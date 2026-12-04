@@ -138,7 +138,7 @@ Task {
         _ = socketpair(AF_UNIX, SOCK_DGRAM, 0, &pair)
         let exited = DispatchSemaphore(value: 0)
         nonisolated(unsafe) var exitReason: String? = "not exited"
-        try engine.start(tunnelFD: pair[0]) { reason in exitReason = reason; exited.signal() }
+        try engine.start(tunnel: UtunClaim(fd: pair[0], socket: 1 /* a stand-in, not a utun */)) { reason in exitReason = reason; exited.signal() }
         // OCPROBE_PING=1: echo requests of several sizes to the gateway's tunnel address
         // (10.98.0.1) through the socket pair, after DTLS and its MTU detection settle. Shows
         // which packet sizes the tunnel really carries (MTU A/B test, 2026-11-10).

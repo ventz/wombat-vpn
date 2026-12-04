@@ -109,10 +109,10 @@ scripts/build-signed.sh --install
   import shows where traffic will go and what's risky before anything is saved, and an import
   from the clipboard clears it afterwards, since a configuration holds its private key.
 - **Cisco AnyConnect:** add a VPN by its gateway address and sign in the way your organization
-  does: password, Duo (push, call or passcode), SAML single sign-on in your default browser
-  (passkeys and password managers work) or inside Wombat, or a keychain certificate. The
-  sign-in shows right on the VPN's Overview, with no pop-up windows. Runs on
-  [OpenConnect](https://www.infradead.org/openconnect/) with DTLS, in its own system extension.
+  does: password, Duo (push, call or passcode), SAML single sign-on (Okta, Entra ID and
+  others) in your default browser (passkeys and password managers work) or inside Wombat, or a
+  keychain certificate. The sign-in shows right on the VPN's Overview, with no pop-up windows.
+  Runs on [OpenConnect](https://www.infradead.org/openconnect/) with DTLS, in its own system extension.
   Profiles export as `.anyconnect` files to share with colleagues. See
   [docs/OPENCONNECT.md](docs/OPENCONNECT.md).
 - **Tailscale:** join a Tailscale tailnet, or one run by your own Headscale, and reach
@@ -150,7 +150,7 @@ scripts/build-signed.sh --install
 wombat import ~/Downloads/home.conf   # approve in the app
 wombat up home
 wombat import work.anyconnect         # a Cisco AnyConnect VPN
-wombat up work                        # sign in in Wombat (password, Duo, SSO)
+wombat up work                        # sign in in Wombat (password, Okta, Duo, SSO)
 wombat show home                      # like `wg show`
 wombat check *.conf --strict          # lint; exit 1 on errors or risks
 (umask 077; wombat genkey > priv.key) && wombat pubkey < priv.key
@@ -208,6 +208,13 @@ Security is the first design goal, ahead of speed and convenience.
   OpenConnect library is built with every process-spawning call stubbed out and is patched for
   memory-safety bugs reachable from a hostile gateway (see
   [Vendor/openconnect/WOMBAT.md](Vendor/openconnect/WOMBAT.md)).
+- **Post-quantum ready.** AnyConnect tunnels offer hybrid ML-KEM key exchange
+  (X25519MLKEM768) first, alongside classic X25519. The gateway decides which one it uses,
+  and the log shows its choice. The build fails if the shipped library ever stops offering
+  the hybrid. Wombat's own sign-in requests offer it too on macOS 26 and later; single sign-on
+  in your browser uses the browser's TLS. WireGuard tunnels resist quantum attacks only with a
+  strong PresharedKey per peer, shared over a secure channel (`wombat genpsk` makes one).
+  Wombat points out tunnels whose peers lack one. Tailscale tailnets aren't post-quantum yet.
 - **Signed end to end.** Developer ID signed and notarized; the app, extension and CLI check each
   other's signatures, and updates are EdDSA-signed on top.
 

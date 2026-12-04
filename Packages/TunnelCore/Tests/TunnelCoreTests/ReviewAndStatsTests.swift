@@ -34,6 +34,18 @@ private func codes(_ c: TunnelConfiguration) -> Set<String> { Set(ConfigReview.r
         #expect(!codes(c).contains("dns-leak"))
     }
 
+    /// No PresharedKey = the handshake is Curve25519 only, so the review says it isn't
+    /// quantum-resistant and how to fix it; a real key clears the note.
+    @Test func missingPSKIsNotQuantumResistant() throws {
+        let without = try config("[Peer]\nPublicKey = \(pubB)\nAllowedIPs = 10.0.0.0/24\nEndpoint = 1.2.3.4:51820")
+        let note = try #require(ConfigReview.review(without).first { $0.code == "no-preshared-key" })
+        #expect(note.level == .info)
+        #expect(note.message.contains("quantum-resistant"))
+        #expect(note.message.contains("wombat genpsk"))
+        let with = try config("[Peer]\nPublicKey = \(pubB)\nPresharedKey = \(psk)\nAllowedIPs = 10.0.0.0/24\nEndpoint = 1.2.3.4:51820")
+        #expect(!codes(with).contains("no-preshared-key"))
+    }
+
     @Test func splitTunnelIsQuiet() throws {
         let c = try config("[Peer]\nPublicKey = \(pubB)\nPresharedKey = \(psk)\nAllowedIPs = 10.0.0.0/24\nEndpoint = 1.2.3.4:51820")
         #expect(codes(c).isEmpty)

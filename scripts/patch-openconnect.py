@@ -151,6 +151,17 @@ PATCHES = [
      "\tif (len < 0 || len > (1 << 20)) /* Wombat: no size wrap */\n"
      "\t\treturn NULL;\n"
      "\tint alloc_len = sizeof(struct pkt) + len;\n"),
+    # 13. The TLS key exchange the gateway picked goes into the "Connected to HTTPS" line, so a
+    #     log shows whether a connection is post-quantum (X25519MLKEM768) or classical (X25519).
+    #     Not a secret: anyone on the path sees the gateway's choice in its ServerHello.
+    ("openssl.c",
+     "\tvpn_progress(vpninfo, PRG_INFO, _(\"Connected to HTTPS on %s with ciphersuite %s\\n\"),\n"
+     "\t\t     vpninfo->hostname, vpninfo->cstp_cipher);\n",
+     "\t{ /* Wombat: name the key exchange (post-quantum or not) */\n"
+     "\t\tconst char *kx = SSL_group_to_name(https_ssl, SSL_get_negotiated_group(https_ssl));\n"
+     "\t\tvpn_progress(vpninfo, PRG_INFO, _(\"Connected to HTTPS on %s with ciphersuite %s, key exchange %s\\n\"),\n"
+     "\t\t\t     vpninfo->hostname, vpninfo->cstp_cipher, kx ? kx : \"unknown\");\n"
+     "\t}\n"),
 ]
 
 for name, old, new in PATCHES:

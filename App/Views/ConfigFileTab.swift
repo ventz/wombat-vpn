@@ -170,6 +170,7 @@ struct ConfigTextEditor: NSViewRepresentable {
 struct DiagnosticsList: View {
     let result: WgQuick.ParseResult
     var findings: [Finding]
+    private static let summarized: Set<String> = ["full-tunnel", "amneziawg"]
 
     /// Editor use: reviews the text being typed (bounded cost since the review is O(n log n)
     /// and capped).
@@ -185,7 +186,7 @@ struct DiagnosticsList: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            if result.diagnostics.isEmpty && findings.isEmpty {
+            if result.diagnostics.isEmpty && !findings.contains(where: { $0.level != .info }) {
                 SuccessLabel("Valid configuration")
             }
             // Risks first, then parse errors and warnings; the review's script-hook finding repeats
@@ -215,6 +216,17 @@ struct DiagnosticsList: View {
                     Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
                 }
                 .accessibilityLabel("Warning: \(f.message)")
+            }
+            // Notes last (e.g. no PresharedKey, so not quantum-resistant): advice, not a problem.
+            // The import review's summary already says where traffic goes and which protocol it
+            // speaks, so those two notes aren't repeated (review quality-14 L5).
+            ForEach(Array(findings.filter { $0.level == .info && !Self.summarized.contains($0.code) }.enumerated()), id: \.offset) { _, f in
+                Label {
+                    Text(f.message)
+                } icon: {
+                    Image(systemName: "info.circle").foregroundStyle(.secondary)
+                }
+                .accessibilityLabel("Note: \(f.message)")
             }
         }
         .font(.callout)

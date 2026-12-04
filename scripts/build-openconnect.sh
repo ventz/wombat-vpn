@@ -33,7 +33,7 @@ STAMP="$OUT/.stamp"
 JOBS="$(sysctl -n hw.ncpu)"
 
 # Skip the rebuild when nothing that feeds the archives changed.
-HASH="$( { echo "$OPENCONNECT_VERSION $OPENSSL_VERSION $ARCHS $MACOS_MIN $SDK"; cat "$0" "$ROOT/Vendor/openconnect/noexec.c" "$ROOT/scripts/patch-openconnect.py"; } | shasum -a 256 | cut -d' ' -f1)"
+HASH="$( { echo "$OPENCONNECT_VERSION $OPENSSL_VERSION $ARCHS $MACOS_MIN $SDK"; cat "$0" "$ROOT/Vendor/openconnect/noexec.c" "$ROOT/Vendor/openconnect/pq-check.c" "$ROOT/scripts/patch-openconnect.py"; } | shasum -a 256 | cut -d' ' -f1)"
 if [[ -f "$OUT/lib/libopenconnect.a" && -f "$STAMP" && "$(cat "$STAMP")" == "$HASH" ]]; then
     echo "build-openconnect: up to date"
     exit 0
@@ -79,7 +79,9 @@ done
 HARDEN="-fstack-protector-strong -ftrivial-auto-var-init=zero"
 # No engines, dynamic modules, legacy provider, apps or docs: openconnect needs none of them,
 # and a static library can't load modules anyway.
-OSSL_OPTIONS="no-shared no-module no-dso no-engine no-legacy no-apps no-docs no-tests no-ui-console no-comp"
+# no-autoload-config: OpenSSL never reads a config file (OPENSSL_CONF or its default path),
+# so nothing outside the binary can change the TLS groups (the post-quantum check proves it).
+OSSL_OPTIONS="no-shared no-module no-dso no-engine no-legacy no-apps no-docs no-tests no-ui-console no-comp no-autoload-config"
 
 for arch in $ARCHS; do
     case "$arch" in
@@ -177,6 +179,60 @@ done
 calls="$(nm -u "$OUT/lib/libopenconnect.a" 2>/dev/null)"
 [[ "$calls" == *_wombat_noexec_fork* && "$calls" == *_wombat_noexec_posix_spawn* ]] \
     || { echo "build-openconnect: nothing calls the no-exec stubs; the renames did not apply" >&2; exit 1; }
+
+# Post-quantum: the TLS channel to the gateway (and the DTLS master secret sent inside it) must
+# offer hybrid X25519MLKEM768 first, with key shares for it and for X25519. Checked three ways,
+# on every architecture slice (x86_64 under Rosetta on Apple silicon); see
+# Vendor/openconnect/pq-check.c and WOMBAT.md:
+#  1. libopenconnect's sources must not touch TLS groups, versions or config loading (defense in
+#     depth; fails closed if no source file is found).
+#  2. pq-check: OpenSSL's own defaults.
+#  3. pq-check-oc: libopenconnect's real ClientHello, set up as OpenConnectEngine does, captured
+#     on a loopback listener. Run once clean and once under a hostile OPENSSL_CONF that would
+#     drop the hybrid: OpenSSL is built no-autoload-config, so the config must have no effect.
+oc_src="$WORK/$first/openconnect-$OPENCONNECT_VERSION"
+oc_files=("$oc_src"/openssl*.c "$oc_src"/*.h)
+[[ ${#oc_files[@]} -ge 5 && -f "${oc_files[0]}" ]] \
+    || { echo "build-openconnect: post-quantum check: libopenconnect sources not found in $oc_src" >&2; exit 1; }
+overrides="$(cat "${oc_files[@]}" | /usr/bin/grep -n -E 'set1_groups|set1_curves|SSL_CTRL_SET_GROUPS|set_tmp_ecdh|SSL_CONF_|SSL_CTX_config|SSL_config\(|CONF_modules_load|OPENSSL_INIT_set_config|OPENSSL_INIT_LOAD_CONFIG|set_ciphersuites|SSL_OP_NO_TLSv1_3|set_max_proto_version\([^,]*https')" && status=0 || status=$?
+if [[ $status -eq 0 ]]; then
+    command rm -f "$OUT/lib/libopenconnect.a"
+    echo "build-openconnect: libopenconnect now changes TLS groups, versions or config; check it keeps X25519MLKEM768:" >&2
+    echo "$overrides" >&2
+    exit 1
+elif [[ $status -ne 1 ]]; then
+    echo "build-openconnect: post-quantum check: the source scan failed (grep exit $status)" >&2
+    exit 1
+fi
+hostile_conf="$WORK/pq-hostile.cnf"
+printf 'openssl_conf = init\n[init]\nssl_conf = ssl\n[ssl]\nsystem_default = sys\n[sys]\nGroups = X25519:P-256\nMaxProtocol = TLSv1.2\n' > "$hostile_conf"
+pq_fail() {
+    command rm -f "$OUT/lib/libopenconnect.a"
+    case "$1" in
+        1) echo "build-openconnect: $2 does NOT offer X25519MLKEM768 as required (see the pq-check line above)" >&2 ;;
+        *) echo "build-openconnect: couldn't run the post-quantum check for $2 (exit $1)" >&2 ;;
+    esac
+    exit 1
+}
+for arch in $ARCHS; do
+    run=()
+    if [[ "$arch" != "$(uname -m)" ]]; then
+        if [[ "$arch" != x86_64 ]] || ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            echo "build-openconnect: the post-quantum check needs to run the $arch slice (install Rosetta: softwareupdate --install-rosetta)" >&2
+            exit 1
+        fi
+        run=(arch -x86_64)
+    fi
+    cc=(clang -isysroot "$SDK" -arch "$arch" -mmacosx-version-min="$MACOS_MIN" -O2
+        -I"$WORK/$arch/prefix/include" -I"$OUT/include/openconnect")
+    "${cc[@]}" "$ROOT/Vendor/openconnect/pq-check.c" "$OUT/lib/libssl.a" "$OUT/lib/libcrypto.a" -o "$WORK/pq-check-$arch"
+    "${cc[@]}" -DWOMBAT_PQ_OPENCONNECT "$ROOT/Vendor/openconnect/pq-check.c" "$OUT/lib/libopenconnect.a" \
+        "$OUT/lib/libssl.a" "$OUT/lib/libcrypto.a" -lxml2 -lz -liconv -o "$WORK/pq-check-oc-$arch"
+    env -u OPENSSL_CONF ${run[@]+"${run[@]}"} "$WORK/pq-check-$arch" || pq_fail $? "OpenSSL ($arch)"
+    env -u OPENSSL_CONF ${run[@]+"${run[@]}"} "$WORK/pq-check-oc-$arch" || pq_fail $? "libopenconnect ($arch)"
+    env OPENSSL_CONF="$hostile_conf" ${run[@]+"${run[@]}"} "$WORK/pq-check-oc-$arch" >/dev/null \
+        || pq_fail $? "libopenconnect ($arch) under a hostile OPENSSL_CONF (is OpenSSL still no-autoload-config?)"
+done
 
 echo "$HASH" > "$STAMP"
 echo "build-openconnect: $OUT/lib ($(lipo -archs "$OUT/lib/libopenconnect.a"); openconnect $OPENCONNECT_VERSION, OpenSSL $OPENSSL_VERSION)"

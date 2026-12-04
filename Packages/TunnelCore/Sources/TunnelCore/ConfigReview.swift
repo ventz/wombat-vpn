@@ -97,11 +97,15 @@ public enum ConfigReview {
                 ? "Peer \(zeroPSK[0].publicKey.abbreviated)'s PresharedKey is all zeros, which is the same as none"
                 : "\(zeroPSK.count) peers have an all-zero PresharedKey, which is the same as none")
         }
+        // WireGuard's handshake is Curve25519 only: traffic recorded today could be decrypted by a
+        // future quantum computer. A PresharedKey is mixed into every session key, which the
+        // WireGuard paper names as its post-quantum layer. Advice, never a refusal (user, 2026-12-04).
+        let pskAdvice = "make one with “wombat genpsk” and set the same key on the server"
         let noPSK = c.peers.filter { $0.presharedKey == nil || $0.presharedKey?.isZero == true }
         if noPSK.count == 1 {
-            add(.info, "no-preshared-key", "Peer \(noPSK[0].publicKey.abbreviated) has no PresharedKey (an extra layer against future quantum attacks)")
+            add(.info, "no-preshared-key", "Peer \(noPSK[0].publicKey.abbreviated) has no PresharedKey, so its traffic isn't quantum-resistant: \(pskAdvice)")
         } else if noPSK.count > 1 {
-            add(.info, "no-preshared-key", "\(noPSK.count) peers have no PresharedKey (an extra layer against future quantum attacks)")
+            add(.info, "no-preshared-key", "\(noPSK.count) peers have no PresharedKey, so their traffic isn't quantum-resistant: \(pskAdvice)")
         }
         for p in c.peers where p.allowedIPs.isEmpty {
             add(.warning, "no-allowed-ips", "Peer \(p.publicKey.abbreviated) has no AllowedIPs, so no traffic is routed to it")
