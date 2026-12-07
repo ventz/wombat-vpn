@@ -487,6 +487,7 @@ struct ExtensionProblemBanner: View {
 
 struct ExtensionBanner: View {
     @ObservedObject var installer: ExtensionInstaller
+    @State private var copied = false
 
     var body: some View {
         HStack(spacing: 12) {
@@ -524,7 +525,21 @@ struct ExtensionBanner: View {
                     SystemSettingsLink.openNetworkExtensions()
                 }
             case .failed:
-                Button("Try Again") { installer.activate() }
+                VStack(alignment: .trailing, spacing: 6) {
+                    // macOS's VPN daemon refused a sound extension: copy `wombat doctor --fix` by
+                    // its full path (it checks the daemon, asks, then restarts exactly that
+                    // process); the installer retries by itself once the daemon is back (2026-12-07).
+                    if installer.daemonSuspected {
+                        Button(copied ? "Copied" : "Copy Command") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(VPNDaemon.fixCommand, forType: .string)
+                            copied = true
+                            Task { try? await Task.sleep(for: .seconds(2)); copied = false }
+                        }
+                        .accessibilityHint("Copies the wombat doctor --fix command to paste into Terminal")
+                    }
+                    Button("Try Again") { installer.activate() }
+                }
             default:
                 EmptyView()
             }

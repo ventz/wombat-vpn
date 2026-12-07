@@ -52,7 +52,7 @@ _wombat_commands() {
     'routes:routes through tunnel interfaces'
     'dns:resolvers in use, and whether they are tunneled'
     'dnsleak:resolvers in use, and whether they are tunneled'
-    'doctor:check the install, extension, app and socket'
+    'doctor:check the install, extension, app, socket and macOS VPN daemon'
     'diagnostics:a report for a problem report (no secrets)'
     'check:lint wg-quick files and .anyconnect profiles'
     'lint:lint wg-quick files and .anyconnect profiles'
@@ -122,6 +122,8 @@ _wombat() {
       _arguments \
         '(-f --follow --last)'{-f,--follow}'[stream new log lines]' \
         '(-f --follow)--last[how far back to show]:duration (like 10m, 1h, 2d): ' && ret=0 ;;
+    doctor)
+      _arguments "--fix[restart macOS's VPN daemon when it's out of file descriptors (sudo)]" && ret=0 ;;
     diagnostics)
       _arguments '--hide-servers[replace server names, addresses and VPN names with placeholders]' \
         '(-o --output)'{-o,--output}'[write the report to a file]:file:_files' \

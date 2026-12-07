@@ -994,7 +994,7 @@ final class TunnelStore: ObservableObject {
 
     // MARK: After an update
 
-    static let updateDisconnectedMessage = "Wombat disconnected this VPN to install an update. Connect again to sign in."
+    static let updateDisconnectedMessage = "This VPN was disconnected while Wombat installed an update. Connect again to sign in."
 
     /// The VPNs Wombat ended so macOS could replace their extension (`ExtensionInstaller`,
     /// review security-13 H1). WireGuard and Tailnet ones connect again; an AnyConnect VPN needs

@@ -57,7 +57,7 @@ themselves keep running when the app quits, and the offline tools work without i
 | `wombat logs [-f] [--last 1h]` | App and extension logs from unified logging (`log stream` / `log show`) |
 | `wombat routes` | Routes through tunnel interfaces (`utun*`) |
 | `wombat dns` | The resolvers macOS uses now, and whether each goes through a tunnel |
-| `wombat doctor` | Checks the install, the extension, the app, the socket, and macOS's VPN daemon |
+| `wombat doctor [--fix]` | Checks the install, the extension, the app, the socket, and macOS's VPN daemon. `--fix` restarts the daemon when it's out of file descriptors (asks first; uses your sudo) |
 | `wombat diagnostics [name] [--hide-servers] [-o FILE] [--last 30m]` | A report to attach to a problem report: versions, extension states, each VPN's settings and last log, and macOS's own VPN session log for these VPNs. No keys, passwords or session cookies; `--hide-servers` also replaces server names, addresses and VPN names. Written 0600 with `-o` |
 
 For a problem that only shows up once, turn on **Settings › Troubleshooting › Debug
@@ -68,8 +68,18 @@ system log, which every account on the Mac can read.
 
 `wombat doctor` also detects a known macOS failure: after weeks of uptime `nesessionmanager` can run
 out of file descriptors. Extensions then fail to activate with a misleading "NetworkExtension key
-must be a non-empty dictionary", and other VPNs lose on-demand. The fix is
-`sudo killall nesessionmanager` (VPNs reconnect within seconds) or a restart.
+must be a non-empty dictionary" (the app shows "extension category returned error"), and other VPNs
+lose on-demand. Only restarting the daemon (or the Mac) fixes it.
+
+`wombat doctor --fix` does that safely. It uses your sudo to list the daemon's open files (one
+file opened thousands of times usually points at the app or extension behind the leak), restarts
+it only when it really is out of descriptors, asks first, and restarts exactly the process it
+examined. Restarting it disconnects every VPN on the Mac, from any app: VPNs with on demand come
+back by themselves, the others need connecting again, and until then a kill switch may not block
+traffic. The app's banner has a Copy Command button that copies this command. While it's open,
+Wombat retries a refused update by itself once the daemon restarts (at most twice per launch, then
+Try Again) and connects its WireGuard and Tailnet VPNs again; AnyConnect VPNs need a new sign-in.
+`sudo killall nesessionmanager` restarts the daemon too, without any of the checks.
 
 ## Offline tools
 

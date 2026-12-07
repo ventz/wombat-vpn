@@ -36,7 +36,8 @@ Diagnostics:
   wombat logs [-f] [--last 1h]         Unified log for the app and extension (log stream/show)
   wombat routes                        Routes through tunnel interfaces (utun*)
   wombat dns                           Which resolvers macOS uses now, and whether they're tunneled
-  wombat doctor                        Check the install, extension, app and socket
+  wombat doctor [--fix]                Check the install, extension, app and socket; --fix restarts
+                                       macOS's VPN daemon when it's out of file descriptors (sudo)
   wombat diagnostics [name] [--hide-servers] [-o FILE] [--last 30m]
                                        A report for a problem report: versions, settings, logs (no secrets)
 
@@ -637,7 +638,7 @@ func cmdDNS() {
     }
 }
 
-func cmdDoctor() {
+func cmdDoctor(_ args: Args) {
     func line(_ ok: Bool?, _ title: String, _ detail: String = "") {
         let mark = ok == nil ? paint("–", "33") : ok! ? paint("✓", "32") : paint("✕", "31")
         print("\(mark) \(title)\(detail.isEmpty ? "" : dim("  \(detail)"))")
@@ -661,18 +662,112 @@ func cmdDoctor() {
     line(FileManager.default.fileExists(atPath: Client.socketPath), "Control socket", Client.socketPath)
     // macOS's VPN daemon can run out of file descriptors after weeks of uptime; it then fails
     // extension validation with a misleading "NetworkExtension key must be a non-empty
-    // dictionary" and breaks other VPNs' on-demand too. Only restarting it helps.
-    let recent = run("/usr/bin/log", ["show", "--last", "10m", "--style", "compact", "--predicate",
-                                      "process == \"nesessionmanager\" AND eventMessage CONTAINS \"Too many open files\""]).output
-    let exhausted = recent.split(separator: "\n").filter { $0.contains("Too many open files") }.count
-    line(exhausted == 0, "macOS VPN daemon (nesessionmanager)",
-         exhausted == 0 ? "healthy" : "out of file descriptors (\(exhausted) errors in 10 min): run `sudo killall nesessionmanager` (VPNs reconnect) or restart the Mac")
+    // dictionary" and breaks other VPNs' on-demand too. Only restarting it helps. The daemon is
+    // identified by uid, parent, path and start time (`VPNDaemonProcess`), the log by path, and
+    // only the running daemon's lines count (the killed one's stay in the window; 2026-12-07).
+    let daemon = VPNDaemonProcess.identity()
+    var exhausted = 0
+    if let daemon {
+        let recent = run("/usr/bin/log", ["show", "--last", "1h", "--style", "compact", "--predicate",
+                                          VPNDaemonEvidence.logPredicate]).output
+        exhausted = VPNDaemonEvidence.errorCount(log: recent, pid: daemon.pid)
+        line(exhausted == 0, "macOS VPN daemon (nesessionmanager)",
+             exhausted == 0 ? "no file-descriptor errors in the last hour"
+                 : "out of file descriptors (\(exhausted) errors in the last hour): run `wombat doctor --fix` or restart the Mac")
+    } else {
+        line(nil, "macOS VPN daemon (nesessionmanager)", "not running or not identifiable; macOS starts it on demand")
+    }
     if let r = try? Client.send(Control.Request(.version), launch: false) {
         let mine = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
         line(r.version == mine, "App answers", "app \(r.version ?? "?"), cli \(mine)")
     } else {
         line(false, "App answers", "no reply on the socket")
     }
+    if args.has("--fix") { fixVPNDaemon(daemon: daemon, logErrors: exhausted) }
+}
+
+/// `wombat doctor --fix`: shows what fills nesessionmanager up, then restarts exactly that
+/// process, with the user's own sudo in their own terminal (no helper, no sudoers: CLAUDE.md
+/// constraint 5). The app retries a refused extension update by itself once the daemon has
+/// restarted, and connects its VPNs again. Reviews 15: the daemon is pinned by pid AND start time
+/// and re-checked right before the kill (M-02, L1); `lsof` is the evidence that decides, since
+/// a log line can be forged by a VPN's name (L1/L3 Fable); paths are sanitized (L2).
+/// 2026-12-07: 2,532 descriptors to another app's URL-filter prefilter file after 19 days.
+func fixVPNDaemon(daemon: ExtensionService.DaemonIdentity?, logErrors: Int) -> Never {
+    print("")
+    guard let daemon else {
+        printErr("wombat: nesessionmanager isn't running or can't be identified; nothing to restart.")
+        exit(Exit.failure.rawValue)
+    }
+    // The log only says where to look (the last hour; a banner may be older): lsof decides.
+    if logErrors == 0 { print("No file-descriptor errors in the last hour; checking its open files anyway.") }
+    guard isatty(STDIN_FILENO) != 0, isatty(STDOUT_FILENO) != 0 else {
+        printErr("wombat: --fix needs a terminal (sudo asks for your password). Or restart the Mac.")
+        exit(Exit.failure.rawValue)
+    }
+    print("Checking which files macOS's VPN daemon has open needs sudo, which asks for your password.")
+    guard run("/usr/bin/sudo", ["-v"], capture: false).status == 0 else {
+        printErr("wombat: sudo failed; nothing was restarted.")
+        exit(Exit.failure.rawValue)
+    }
+    // Don't leave sudo open in this terminal (`exit` skips `defer`, so every exit goes through this).
+    func done(_ code: Exit) -> Never { _ = run("/usr/bin/sudo", ["-k"]); exit(code.rawValue) }
+    let pid = String(daemon.pid)
+    let lsof = run("/usr/bin/sudo", ["-n", "/usr/sbin/lsof", "-n", "-P", "-F", "n", "-p", pid])
+    let counts = VPNDaemonEvidence.tally(lsof: lsof.output)
+    let total = counts.values.reduce(0, +)
+    // lsof exits 1 with output when some files can't be described; no output at all is a failure.
+    guard total > 0, VPNDaemonProcess.identity() == daemon else {
+        printErr("wombat: couldn't list nesessionmanager's open files (lsof exited \(lsof.status)); nothing was restarted.")
+        done(.failure)
+    }
+    print("nesessionmanager (pid \(pid)) has \(total) open files.")
+    let leaks = VPNDaemonEvidence.leaks(counts)
+    for leak in leaks {
+        let shown = TunnelName.line(leak.path)
+        print("  \(leak.count) × \(shown.count > 160 ? String(shown.prefix(160)) + "…" : shown)")
+    }
+    guard total >= VPNDaemonEvidence.exhaustedFiles else {
+        print("That isn't enough to run out of file descriptors, so it wasn't restarted. If an extension")
+        print("update still fails, restart the Mac.")
+        done(.failure)
+    }
+    if !leaks.isEmpty {
+        print("One file opened that often usually points at the app or extension leaking it (macOS's")
+        print("daemon does the opening for it). Report it to that app's developer.")
+    }
+    print("")
+    print("Restarting it disconnects every VPN on this Mac, from any app. VPNs with on demand come")
+    print("back by themselves; connect the others again. Until a VPN is connected again, its kill")
+    print("switch may not block traffic. While it's open, Wombat retries a refused update and connects")
+    print("its WireGuard and Tailnet VPNs again; AnyConnect VPNs need a new sign-in.")
+    print("Restart it now? [y/N] ", terminator: "")
+    guard let answer = readLine(), ["y", "yes"].contains(answer.lowercased()) else {
+        print("Not restarted.")
+        done(.failure)
+    }
+    // The same process that was examined, or nothing (pid reuse, a restart meanwhile).
+    guard VPNDaemonProcess.identity() == daemon else {
+        print("nesessionmanager has changed since it was examined (it restarted?); nothing was restarted. Run `wombat doctor` again.")
+        done(.failure)
+    }
+    guard run("/usr/bin/sudo", ["-n", "/bin/kill", "-TERM", pid], capture: false).status == 0 else {
+        printErr("wombat: couldn't restart nesessionmanager.")
+        done(.failure)
+    }
+    for _ in 0..<20 {
+        usleep(500_000)
+        if let now = VPNDaemonProcess.identity(), now != daemon {
+            print("Restarted (pid \(now.pid)). If Wombat is open and was waiting to install an update, it retries by itself (or click Try Again).")
+            done(.ok)
+        }
+    }
+    if VPNDaemonProcess.identity() == daemon {
+        print("It didn't stop. Restart the Mac instead.")
+    } else {
+        print("Stopped; macOS hasn't started it again yet. It normally does within a few seconds; if not, restart the Mac.")
+    }
+    done(.failure)
 }
 
 /// Tunnel names for shell completion, one sanitized name per line; never launches the app
@@ -771,7 +866,7 @@ do {
     case "diagnostics": try cmdDiagnostics(args)
     case "routes": cmdRoutes()
     case "dns", "dnsleak": cmdDNS()
-    case "doctor": cmdDoctor()
+    case "doctor": cmdDoctor(args)
     case "check", "lint": try cmdCheck(args)
     case "genkey": print(KeyPair.generatePrivateKey().base64)
     case "genpsk": print(KeyPair.generatePresharedKey().base64)

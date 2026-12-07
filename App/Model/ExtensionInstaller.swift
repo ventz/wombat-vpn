@@ -21,6 +21,8 @@ class ExtensionInstaller: NSObject, ObservableObject {
     private let log = Logger(subsystem: AppIdentity.logSubsystem, category: "extension")
     /// The next replacement may go ahead: this extension's tunnels were stopped for it.
     private var replacementPrepared = false
+    /// This request was answered `.replace`: if it fails now, the older extension stays installed.
+    private var replacing = false
     /// A replacement was canceled on purpose while its tunnels stop; its failure isn't one.
     private var deferringReplacement = false
     /// The canceled request, until its own "canceled" callback arrives: only then is the next
@@ -41,6 +43,19 @@ class ExtensionInstaller: NSObject, ObservableObject {
     /// `checkService` after an activation, shown as a banner. Only a restart or a higher build fixes it.
     @Published private(set) var serviceMissing = false
     private var serviceCheck: Task<Void, Never>?
+    /// The last failure was the category's refusal of a sound extension: macOS's VPN daemon is
+    /// most likely out of file descriptors (2026-12-07). The banner offers the restart command,
+    /// and `daemonWatch` retries the activation by itself once the daemon has been restarted.
+    @Published private(set) var daemonSuspected = false
+    private var daemonWatch: Task<Void, Never>?
+    /// Automatic retries made this launch, and when the last one was (`ExtensionService.AutoRetry`).
+    private var automaticRetries = 0
+    private var lastAutomaticRetry: Date?
+    /// Bumped by every activation: a bundle check that finishes after Try Again writes nothing.
+    private var attempt = 0
+    /// The latest request: a failure of an older one (Try Again during approval) changes nothing
+    /// (security-15b N4).
+    private var currentRequest: ObjectIdentifier?
 
     init(identifier: String = AppIdentity.extensionBundleID, engineName: String = "WireGuard",
          machService: String = AppIdentity.extensionMachService) {
@@ -69,7 +84,11 @@ class ExtensionInstaller: NSObject, ObservableObject {
             return
         }
         state = .activating
+        attempt += 1
+        daemonSuspected = false
+        stopDaemonWatch()
         let request = OSSystemExtensionRequest.activationRequest(forExtensionWithIdentifier: identifier, queue: .main)
+        currentRequest = ObjectIdentifier(request)
         request.delegate = self
         OSSystemExtensionManager.shared.submitRequest(request)
     }
@@ -112,6 +131,7 @@ extension ExtensionInstaller: OSSystemExtensionRequestDelegate {
         return MainActor.assumeIsolated { () -> OSSystemExtensionRequest.ReplacementAction in
             if replacementPrepared || deferredThisLaunch {
                 replacementPrepared = false
+                replacing = true
                 return .replace
             }
             deferredThisLaunch = true
@@ -150,9 +170,11 @@ extension ExtensionInstaller: OSSystemExtensionRequestDelegate {
         }
         guard !active.isEmpty else { return }
         log.notice("Stopping \(active.count, privacy: .public) VPN(s) before replacing \(self.identifier, privacy: .public)")
-        stoppedForReplacement = active.compactMap {
+        let ids = active.compactMap {
             (($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?[ProviderConfigKey.tunnelID] as? String).flatMap(UUID.init)
         }
+        // Added to, not replaced: VPNs a daemon restart ended may already be listed.
+        for id in ids where !stoppedForReplacement.contains(id) { stoppedForReplacement.append(id) }
         active.forEach { $0.connection.stopVPNTunnel() }
         for _ in 0..<150 where active.contains(where: { ![.disconnected, .invalid].contains($0.connection.status) }) {
             try? await Task.sleep(for: .milliseconds(100))
@@ -192,6 +214,8 @@ extension ExtensionInstaller: OSSystemExtensionRequestDelegate {
         MainActor.assumeIsolated {
             log.notice("System extension \(self.identifier, privacy: .public) active (result \(result.rawValue, privacy: .public))")
             replacementPrepared = false  // a later update stops the tunnels again (L7)
+            replacing = false
+            stopDaemonWatch()
             state = .active
             // A replacement that finishes at the next restart leaves today's job alone.
             reportStoppedTunnels()
@@ -211,16 +235,143 @@ extension ExtensionInstaller: OSSystemExtensionRequestDelegate {
                     if deferredRequest == failed { deferredRequest = nil }
                     return
                 }
+                guard currentRequest == failed else { return }  // an older request's late answer (security-15c F1)
                 replacementPrepared = false
                 state = .active
+                reportStoppedTunnels()  // e.g. VPNs a daemon restart ended (security-15b N3)
                 checkService()
                 return
             }
+            guard currentRequest == failed else {
+                log.notice("Ignoring a failure of an earlier request for \(self.identifier, privacy: .public)")
+                return
+            }
             replacementPrepared = false
+            let wasReplacing = replacing
+            replacing = false
             reportStoppedTunnels()  // the old extension still runs them
-            log.error("System extension \(self.identifier, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
-            state = .failed(error.localizedDescription)
+            let ns = error as NSError
+            log.error("System extension \(self.identifier, privacy: .public) failed (\(ns.domain, privacy: .public) \(code, privacy: .public)): \(error.localizedDescription, privacy: .public)")
+            guard ExtensionService.isValidationFailure(domain: ns.domain, code: code, description: error.localizedDescription) else {
+                state = .failed(ExtensionService.activationFailedMessage(
+                    domain: ns.domain, code: code, description: error.localizedDescription, replacing: wasReplacing))
+                daemonSuspected = false
+                stopDaemonWatch()
+                return
+            }
+            // The category refused: check our own copy first (off the main actor: it hashes the
+            // whole extension), then blame either this copy or macOS's VPN daemon.
+            let attempt = self.attempt, identifier = self.identifier
+            let domain = ns.domain, description = error.localizedDescription
+            state = .failed(ExtensionService.activationFailedMessage(
+                domain: domain, code: code, description: description, replacing: wasReplacing))
+            Task { @MainActor in
+                let bundle = await Task.detached { VPNDaemon.checkBundledExtension(identifier: identifier) }.value
+                guard attempt == self.attempt, self.currentRequest == failed else { return }  // Try Again meanwhile
+                self.state = .failed(ExtensionService.activationFailedMessage(
+                    domain: domain, code: code, description: description,
+                    replacing: wasReplacing, bundle: bundle))
+                self.daemonSuspected = bundle != .unsound
+                if self.daemonSuspected { self.afterDaemonRefusal() } else { self.stopDaemonWatch() }
+            }
         }
+    }
+}
+
+// MARK: - macOS's VPN daemon out of file descriptors
+
+extension ExtensionInstaller {
+    /// The banner blames the daemon. Retry by itself (`ExtensionService.AutoRetry`): at most
+    /// twice per launch, either once the daemon has been restarted (`wombat doctor --fix`, the
+    /// manual command, a reboot of the service) or, right after an automatic retry that was
+    /// refused again, once more 10 s later (the new daemon was still starting, quality-15 M3).
+    /// After that only Try Again. A local process can't fake a restart (`VPNDaemonProcess`).
+    fileprivate func afterDaemonRefusal() {
+        let since = lastAutomaticRetry.map { Date().timeIntervalSince($0) }
+        switch ExtensionService.AutoRetry.afterRefusal(retriesSoFar: automaticRetries, sinceLastRetry: since) {
+        case .stop:
+            log.notice("Not retrying \(self.identifier, privacy: .public) again by itself; Try Again stays")
+            stopDaemonWatch()
+        case .retrySoon:
+            daemonWatch?.cancel()
+            daemonWatch = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(10))
+                guard let self, !Task.isCancelled, self.daemonSuspected else { return }
+                // VPNs reconnected on the old extension meanwhile end with the replacement:
+                // list them so they come back afterwards (security-15b N2).
+                let up = await self.activeTunnelIDs() ?? []
+                guard !Task.isCancelled, self.daemonSuspected else { return }
+                self.retryAfterDaemonRestart(reconnect: up)
+            }
+        case .waitForRestart:
+            watchDaemon()
+        }
+    }
+
+    /// Looks at the daemon every 3 s (every 30 s after 20 minutes) for as long as the banner
+    /// shows. Every 30 s it also notes this user's VPNs on this extension that are up: killing
+    /// the daemon ends them, and they're connected again after the update (`onReplaced` →
+    /// `TunnelStore.reconnectAfterUpdate`), so a kill-switch VPN doesn't stay down (reviews 15, M1).
+    private func watchDaemon() {
+        daemonWatch?.cancel()
+        daemonWatch = Task { @MainActor [weak self] in
+            var baseline: ExtensionService.DaemonIdentity?
+            var up: [UUID] = []
+            var lastLook = Date.distantPast
+            let start = Date()
+            while true {
+                guard let self, !Task.isCancelled, self.daemonSuspected else { return }
+                // The daemon first: once it has restarted, the VPNs are already down, so the list
+                // from before the restart is the one to reconnect (security-15b N1).
+                let now = VPNDaemon.identity()
+                if baseline == nil {
+                    baseline = now  // unreadable at first: start from the first one seen
+                } else if ExtensionService.daemonRestarted(since: baseline, now: now) {
+                    // Give the new daemon a moment to come up before sysextd asks it to validate.
+                    try? await Task.sleep(for: .seconds(3))
+                    guard !Task.isCancelled, self.daemonSuspected else { return }
+                    self.log.notice("macOS's VPN daemon restarted; retrying \(self.identifier, privacy: .public)")
+                    self.retryAfterDaemonRestart(reconnect: up)
+                    return
+                }
+                if Date().timeIntervalSince(lastLook) >= 30 {
+                    lastLook = Date()
+                    // Kept only if it loaded and the daemon didn't restart while it loaded.
+                    if let fresh = await self.activeTunnelIDs(), VPNDaemon.identity() == baseline { up = fresh }
+                }
+                let wait = ExtensionService.AutoRetry.pollInterval(after: Date().timeIntervalSince(start))
+                try? await Task.sleep(for: .seconds(wait))
+            }
+        }
+    }
+
+    private func retryAfterDaemonRestart(reconnect up: [UUID]) {
+        daemonWatch = nil
+        // The first automatic retry may run the stop-and-quit replacement step again (pitfall 43):
+        // the restart ended this extension's VPNs anyway. Never while a deferral is in flight,
+        // and only once per launch, so the security-13 L2 bound becomes two rounds, not one per restart.
+        if automaticRetries == 0, deferredRequest == nil, !deferringReplacement { deferredThisLaunch = false }
+        automaticRetries += 1
+        lastAutomaticRetry = Date()
+        for id in up where !stoppedForReplacement.contains(id) { stoppedForReplacement.append(id) }
+        activate()
+    }
+
+    /// This user's connected or connecting VPNs on this extension (any kill switch or on-demand setting).
+    private func activeTunnelIDs() async -> [UUID]? {
+        guard let managers = try? await NETunnelProviderManager.loadAllFromPreferences() else { return nil }
+        return managers.compactMap {
+            guard let proto = $0.protocolConfiguration as? NETunnelProviderProtocol,
+                  proto.providerBundleIdentifier == identifier,
+                  (proto.providerConfiguration?[ProviderConfigKey.ownerUID] as? NSNumber)?.uint32Value == getuid(),
+                  [.connected, .connecting, .reasserting].contains($0.connection.status) else { return nil }
+            return (proto.providerConfiguration?[ProviderConfigKey.tunnelID] as? String).flatMap(UUID.init)
+        }
+    }
+
+    fileprivate func stopDaemonWatch() {
+        daemonWatch?.cancel()
+        daemonWatch = nil
     }
 }
 
