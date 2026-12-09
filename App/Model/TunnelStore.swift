@@ -441,25 +441,40 @@ final class TunnelStore: ObservableObject {
 
     private var reloading = false
     private var reloadAgain = false
+    private var reloadWaiters: [CheckedContinuation<Void, Never>] = []
 
     /// Configuration-change notifications arrive in bursts; one reload runs at a time and a
     /// burst collapses into one more pass, so an older result can't overwrite a newer one.
+    /// A caller that arrives while a reload runs waits for the pass it asked for: `save()` used to
+    /// return here at once, while macOS's change notification (posted before the save returns) had
+    /// a reload in flight that started too early to see the new VPN. `save()` then handed back an
+    /// unloaded copy, and `wombat import` reported the new VPN as "invalid" (2026-12-08).
     func reload() async {
         #if DEBUG
         if DemoMode.isOn { return }
         #endif
-        if reloading { reloadAgain = true; return }
+        if reloading {
+            reloadAgain = true
+            await withCheckedContinuation { reloadWaiters.append($0) }
+            return
+        }
         reloading = true
-        defer { reloading = false }
         repeat {
             reloadAgain = false
             await reloadOnce()
         } while reloadAgain
+        reloading = false
+        let waiters = reloadWaiters
+        reloadWaiters = []
+        for waiter in waiters { waiter.resume() }
     }
 
     private func reloadOnce() async {
         do {
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+            // A newer request came in while this list was loading (a save that finished, another
+            // change): it may predate that change, so don't publish it; the next pass reads again.
+            if reloadAgain { return }
             var next: [Tunnel] = []
             for manager in managers {
                 guard let proto = manager.protocolConfiguration as? NETunnelProviderProtocol,
