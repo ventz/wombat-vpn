@@ -32,6 +32,9 @@ final class BrowserSignIn: @unchecked Sendable {
     private var openedLoginPage = false
     private var continuation: CheckedContinuation<Data, Error>?
     private var done = false
+    private var startedListeners = 0
+    private var cancelledListeners = 0
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
 
     /// True for a blob that decrypts with this sign-in's key: anything else (a stray or forged
     /// request) gets a 404 and the listener keeps waiting (the one-shot can't be wasted).
@@ -77,6 +80,8 @@ final class BrowserSignIn: @unchecked Sendable {
     static let timeoutMinutes = 10
     static let timedOut = "The sign-in in the browser wasn't finished within \(timeoutMinutes) minutes. Connect again to start over."
 
+    static func isPortBusy(_ error: Error) -> Bool { (error as? Failure)?.errorDescription == portBusy }
+
     private static let portBusy =
         "Wombat couldn't listen on localhost port 29786 for the browser's answer. Another VPN client (Cisco Secure Client) may be using it; quit it, or sign in with Wombat's window (Edit VPN › Advanced)."
 
@@ -106,9 +111,19 @@ final class BrowserSignIn: @unchecked Sendable {
         }
     }
 
-    func openLoginPage() { open(request.loginURL) }
-
     func cancel() { queue.async { self.finish(.failure(CancellationError())) } }
+
+    /// Returns once this sign-in's listeners have let go of the port (at most 2 s), so a new
+    /// sign-in started right after can listen on it instead of reporting it busy.
+    func waitUntilReleased() async {
+        await withCheckedContinuation { (waiter: CheckedContinuation<Void, Never>) in
+            queue.async { [self] in
+                guard done, cancelledListeners < startedListeners else { return waiter.resume() }
+                releaseWaiters.append(waiter)
+                queue.asyncAfter(deadline: .now() + 2) { [self] in resumeReleaseWaiters() }
+            }
+        }
+    }
 
     // MARK: On `queue`
 
@@ -142,11 +157,15 @@ final class BrowserSignIn: @unchecked Sendable {
                     if self.failedListeners >= self.listeners.count {
                         self.finish(.failure(Failure(errorDescription: Self.portBusy)))
                     }
+                case .cancelled:
+                    self.cancelledListeners += 1
+                    if self.cancelledListeners >= self.startedListeners { self.resumeReleaseWaiters() }
                 default: break
                 }
             }
             listener.start(queue: queue)
             listeners.append(listener)
+            startedListeners += 1
         }
     }
 
@@ -253,5 +272,11 @@ final class BrowserSignIn: @unchecked Sendable {
         connections = connections.filter { answering.contains($0.key) }
         continuation?.resume(with: result)
         continuation = nil
+    }
+
+    private func resumeReleaseWaiters() {
+        let waiters = releaseWaiters
+        releaseWaiters = []
+        for waiter in waiters { waiter.resume() }
     }
 }

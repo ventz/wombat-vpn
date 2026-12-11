@@ -30,6 +30,8 @@ final class SignInCoordinator: ObservableObject {
         }
     }
     @Published private(set) var tunnelName = ""
+    /// Another AnyConnect VPN the user tried to turn on while this sign-in runs.
+    @Published private(set) var waitingName: String?
     @Published private(set) var server = ""
     /// The VPN being signed in to: its Overview shows the sign-in.
     @Published private(set) var activeTunnelID: UUID?
@@ -57,17 +59,24 @@ final class SignInCoordinator: ObservableObject {
     func signIn(tunnelID: UUID, name: String, profile: OpenConnectProfile) async throws -> AnyConnectSession {
         guard !busy else {
             // The sign-in may be out of sight: bring it back rather than only failing. The error
-            // isn't kept on the VPN (TunnelErrorRules.shownError), so say it here (A-M1).
+            // isn't kept on the VPN (TunnelErrorRules.shownError), so say it here (A-M1), and on
+            // screen: turning on one VPN and landing on another's sign-in looked like a wrong
+            // selection (user, 2026-12-09).
+            if tunnelID != activeTunnelID { waitingName = name }
             showPanel()
             say(Busy().errorDescription ?? "", .high)
             throw Busy()
         }
         busy = true
         activeTunnelID = tunnelID
+        restartRequested = false
+        userCanceled = false
         defer {
             busy = false
             activeTunnelID = nil
             lastPrompt = nil
+            restartRequested = false
+            waitingName = nil
         }
         var identity: SecIdentity?
         if let sha = profile.clientCertificate {
@@ -81,28 +90,60 @@ final class SignInCoordinator: ObservableObject {
         show()
         // A CLI `wombat up` starts a sign-in while another app is in front: say so (A5-L7).
         say("Wombat: sign in to \(name)", .high)
-        // STRAP keys let the gateway offer the default browser; only when the profile allows it
-        // and pins no certificate, which a browser can't check (review NEW-1).
-        let strap = profile.usesBrowserSignIn ? AnyConnectStrap() : nil
-        var browser: (@Sendable (SSORequest) async throws -> Data)?
-        if strap != nil {
-            browser = { request in try await SignInCoordinator.shared.runBrowser(request, accepts: { (try? strap?.decryptToken($0)) != nil }) }
-        }
-        let prompts = AnyConnectPrompts(
-            fill: { prompt in await SignInCoordinator.shared.askForm(prompt) },
-            singleSignOn: { request in try await SignInCoordinator.shared.runSSO(request, store: tunnelID) },
-            externalBrowser: browser)
-        let signIn = AnyConnectSignIn(profile: profile, transport: URLSessionGatewayTransport(profile: profile, identity: identity, strap: strap),
-                                      prompts: prompts, hasClientCertificate: identity != nil, strap: strap)
-        let task = Task { try await signIn.run() }
-        self.task = task
-        defer { self.task = nil }
-        do {
-            return try await task.value
-        } catch is CancellationError {
-            throw AnyConnectSignInError.canceled
+        // "Open a New Sign-In Page" starts over from the gateway's init: its SAML page (`ctx=`)
+        // expires after a few minutes, and reopening the old URL only showed "Failed to generate
+        // SAML AuthnRequest" (user, 2026-12-09). Each attempt gets a fresh STRAP key and session.
+        var restarted = false
+        var portRetries = 0
+        while true {
+            // STRAP keys let the gateway offer the default browser; only when the profile allows it
+            // and pins no certificate, which a browser can't check (review NEW-1).
+            let strap = profile.usesBrowserSignIn ? AnyConnectStrap() : nil
+            var browser: (@Sendable (SSORequest) async throws -> Data)?
+            if strap != nil {
+                browser = { request in try await SignInCoordinator.shared.runBrowser(request, accepts: { (try? strap?.decryptToken($0)) != nil }) }
+            }
+            let prompts = AnyConnectPrompts(
+                fill: { prompt in await SignInCoordinator.shared.askForm(prompt) },
+                singleSignOn: { request in try await SignInCoordinator.shared.runSSO(request, store: tunnelID) },
+                externalBrowser: browser)
+            let signIn = AnyConnectSignIn(profile: profile, transport: URLSessionGatewayTransport(profile: profile, identity: identity, strap: strap),
+                                          prompts: prompts, hasClientCertificate: identity != nil, strap: strap)
+            let task = Task { try await signIn.run() }
+            self.task = task
+            do {
+                let session = try await task.value
+                self.task = nil
+                return session
+            } catch {
+                self.task = nil
+                // Only the cancellation the restart caused starts over; any other error is shown
+                // (review security-16 L1).
+                let canceled = error is CancellationError || error as? AnyConnectSignInError == .canceled
+                if restartRequested && !userCanceled && canceled {
+                    restartRequested = false
+                    restarted = true
+                    portRetries = 0
+                    step = .working("Getting a new sign-in page from \(profile.displayServer)…")
+                    continue
+                }
+                // Right after a restart the old listener's sockets may still hold port 29786 for a
+                // moment (security-16 NV1): try again briefly rather than blame another VPN client.
+                if restarted && BrowserSignIn.isPortBusy(error) && portRetries < 3 && !userCanceled {
+                    portRetries += 1
+                    try? await Task.sleep(for: .seconds(1))
+                    if !userCanceled { continue }
+                }
+                if error is CancellationError { throw AnyConnectSignInError.canceled }
+                throw error
+            }
         }
     }
+
+    /// Set by "Open a New Sign-In Page": the browser step ends and `signIn` starts over.
+    private var restartRequested = false
+    /// Cancel wins over a restart that is under way.
+    private var userCanceled = false
 
     private func askForm(_ prompt: AnyConnectPrompt) async -> [String: String]? {
         if task?.isCancelled == true { return nil }
@@ -179,14 +220,31 @@ final class SignInCoordinator: ObservableObject {
         defer { browserSignIn = nil }
         step = .browser(request)
         say("The sign-in page opened in your default browser. Finish signing in there.")
-        let blob = try await browser.run()
+        let blob: Data
+        do {
+            blob = try await browser.run()
+        } catch {
+            // The next attempt listens on the same port: wait until this one has let it go.
+            if restartRequested { await browser.waitUntilReleased() }
+            throw error
+        }
+        // The answer came in first: a click on "Open a New Sign-In Page" in between is moot
+        // (security-16 L1).
+        restartRequested = false
         step = .working("Signing in…")
         // Back to Wombat from the browser.
         NSApp.activate()
         return blob
     }
 
-    func openBrowserAgain() { browserSignIn?.openLoginPage() }
+    /// Asks the gateway for a new sign-in page and opens it (the old one may have expired).
+    func openNewBrowserPage() {
+        guard let browserSignIn, !userCanceled else { return }
+        restartRequested = true
+        step = .working("Getting a new sign-in page…")
+        say("Getting a new sign-in page")
+        browserSignIn.cancel()
+    }
 
     #if DEBUG
     /// Demo mode (screenshots) only: shows a sign-in step without a gateway.
@@ -213,6 +271,8 @@ final class SignInCoordinator: ObservableObject {
         // Typed answers and the SSO page go from the screen at once, not when the network
         // round trip ends (S5B-L3).
         step = .working("Canceling…")
+        userCanceled = true
+        restartRequested = false
         task?.cancel()
         formContinuation?.resume(returning: nil)
         formContinuation = nil
@@ -280,6 +340,16 @@ struct SignInView: View {
 
     var body: some View {
         Card(title: "Sign in to \(coordinator.tunnelName)", systemImage: "person.badge.key") {
+            if let waiting = coordinator.waitingName {
+                // Orange icon only: orange body text is under 3:1 on the light card.
+                Label {
+                    Text("“\(waiting)” didn't connect: Wombat signs in to one AnyConnect VPN at a time. Finish or cancel this sign-in, then connect “\(waiting)” again.")
+                        .fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).accessibilityHidden(true)
+                }
+                .padding(.bottom, 4)
+            }
             switch coordinator.step {
             case .working(let text):
                 HStack(spacing: 12) {
@@ -310,12 +380,12 @@ struct SignInView: View {
                     }
                     Text("The sign-in page for \(request.loginURL.host() ?? coordinator.server) opened in your default browser. Finish signing in there.")
                         .fixedSize(horizontal: false, vertical: true)
-                    Text("This stays here until you're signed in, for up to \(BrowserSignIn.timeoutMinutes) minutes. Then Wombat connects, and it goes away on its own.")
+                    Text("This stays here until you're signed in, for up to \(BrowserSignIn.timeoutMinutes) minutes. Then Wombat connects, and it goes away on its own. If the page shows an error or you closed it, open a new one.")
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     HStack {
-                        Button("Open Sign-In Page Again") { coordinator.openBrowserAgain() }
-                            .help("If you closed the browser tab, or it opened in the wrong window")
+                        Button("Open a New Sign-In Page") { coordinator.openNewBrowserPage() }
+                            .help("Gets a fresh sign-in page from the gateway: its pages expire after a few minutes")
                         Button("Cancel") { coordinator.cancel() }
                     }
                 }
