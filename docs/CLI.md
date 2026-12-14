@@ -37,17 +37,17 @@ themselves keep running when the app quits, and the offline tools work without i
 | Command | Does |
 |---|---|
 | `wombat status [name] [--json]` | Tunnels and their state (aliases: `list`, `ls`; also the default command) |
-| `wombat up <name>` | Connect (alias `connect`); waits until connected and reports. An AnyConnect VPN opens its sign-in window in Wombat first |
+| `wombat up <name>` | Connect (alias `connect`); waits until connected and reports. An AnyConnect VPN opens its sign-in window in Wombat first. One whose profile sets `Routes` or `DNSDomains` is refused while that setting is off (see `import`) |
 | `wombat down [name]` | Disconnect one tunnel, or all (alias `disconnect`) |
 | `wombat toggle <name>` | Connect or disconnect |
-| `wombat show [name] [--json]` | Peers, endpoints, latest handshake, transfer, like `wg show`; for AnyConnect the gateway, addresses, routes, DNS and transport |
-| `wombat import <file\|-> [--name N]` | Add a tunnel (`.conf`) or an AnyConnect VPN (`.anyconnect` profile); you approve it in the app |
+| `wombat show [name] [--json]` | Peers, endpoints, latest handshake, transfer, like `wg show`; for AnyConnect the gateway, addresses, routes (marked when they are the profile's `Routes`, not the gateway's), DNS and transport |
+| `wombat import <file\|-> [--name N]` | Add a tunnel (`.conf`) or an AnyConnect VPN (`.anyconnect` profile); you approve it in the app. A profile that sets `Routes` or `DNSDomains` is refused, before any prompt, unless **Settings › General › Let AnyConnect profiles choose their own routes** is on in the app; no `wombat` command turns it on |
 | `wombat export <name> [--with-keys]` | Print the config; keys need Touch ID or your password. An AnyConnect profile has no secrets |
 | `wombat rename <name> <new-name>` | Rename |
 | `wombat delete <name>` | Delete the tunnel and its keys; you approve it in the app |
 | `wombat ondemand <name> on\|off [--no-wifi\|--wifi] [--no-ethernet\|--ethernet]` | Connect automatically (WireGuard only: AnyConnect needs a sign-in each time) |
 | `wombat ondemand <name> trust\|untrust <wifi-name>` | Disconnect on (or stop trusting) a Wi-Fi network |
-| `wombat killswitch <name> on\|off [--allow-lan] [--allow-discovery]` | Block traffic outside the tunnel; the local network stays blocked unless `--allow-lan`, which also works with `off` for a split tunnel. `--allow-discovery` (implies `--allow-lan`, kill switch on only) also lets Bonjour discovery out, so AirPlay devices and network printers show up |
+| `wombat killswitch <name> on\|off [--allow-lan] [--allow-discovery]` | Block traffic outside the tunnel; the local network stays blocked unless `--allow-lan`, which also works with `off` for a split tunnel. `--allow-discovery` (implies `--allow-lan`, kill switch on only) also lets Bonjour discovery out, so AirPlay devices and network printers show up. `on` is refused for an AnyConnect VPN whose profile sets `Routes`, which the kill switch would undo |
 | `wombat log <name>` | Recent log lines from the tunnel's current run, or its last one once it has stopped |
 
 ## Diagnostics
@@ -85,7 +85,7 @@ Try Again) and connects its WireGuard and Tailnet VPNs again; AnyConnect VPNs ne
 
 | Command | Does |
 |---|---|
-| `wombat check <file>... [--strict] [--json]` | Lint wg-quick files (AmneziaWG 1.0 to 2.0 settings included) and `.anyconnect` profiles: errors with line numbers, warnings, security review |
+| `wombat check <file>... [--strict] [--json]` | Lint wg-quick files (AmneziaWG 1.0 to 2.0 settings included) and `.anyconnect` profiles: errors with line numbers, warnings, security review (for a profile's `Routes` and `DNSDomains`: what they leave outside the VPN, very wide entries, where name lookups go with `Routes` but no `DNSDomains`, and that the kill switch can't be on with `Routes`). It reads the files only, not the app's settings, so it reviews those keys whether or not the app's switch for them is on; the app enforces the switch on import, save and connect |
 | `wombat genkey` | New private key (like `wg genkey`) |
 | `wombat pubkey` | Public key for the private key on stdin (like `wg pubkey`) |
 | `wombat genpsk` | New preshared key (like `wg genpsk`) |
@@ -127,6 +127,11 @@ five minutes), also across an app restart, so a script can't keep asking. An una
 request is canceled after two minutes, like a dialog. If the Wombat app is older than the
 `wombat` command, the command refuses to talk to it. macOS's own controls (System Settings, `scutil --nc stop`) can still stop a tunnel. Before sending anything, `wombat` checks that the socket belongs to the
 signed Wombat app, since an import carries a private key.
+
+Some settings have no command at all: Wombat changes them only in its own Settings. One is
+**Settings › General › Let AnyConnect profiles choose their own routes**, which a profile's
+`Routes` and `DNSDomains` need. While it is off, `import` and `up` refuse such a profile with the
+same message as the app, printed in full.
 
 ## JSON output
 

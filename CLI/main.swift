@@ -211,7 +211,12 @@ func call(_ request: Control.Request, timeout: Int = 135) throws -> Control.Resp
     try requireCurrentApp(before: request)
     let response = try Client.send(request, timeout: timeout)
     guard response.ok else {
-        printErr("wombat: \(response.error.map(safe) ?? "request failed")")
+        // The refusals about a profile's Routes and DNSDomains (issue #5: the kill switch, and the
+        // switch for them in the app's Settings) end with why and what to do, so they are cleaned
+        // like a log line rather than cut like a name (`safe` keeps 64 characters). Every other
+        // error is printed as before.
+        let error = response.error.map { OpenConnectProfile.isRoutingRefusal($0) ? TunnelName.line($0) : safe($0) }
+        printErr("wombat: \(error ?? "request failed")")
         exit(Exit.failure.rawValue)
     }
     return response
@@ -298,7 +303,7 @@ func cmdShow(_ args: Args) throws {
             print("  \(bold("protocol")): anyconnect (openconnect)")
             if let g = oc.gateway { print("  \(bold("gateway")): \(safe(g))") }
             for a in [oc.ipv4, oc.ipv6].compactMap({ $0 }) { print("  \(bold("address")): \(a)") }
-            print("  \(bold("routes")): \(oc.fullTunnel ? "all traffic" : oc.routes.joined(separator: ", "))")
+            print("  \(bold("routes")): \(oc.routesSummary)")
             if !oc.dnsServers.isEmpty { print("  \(bold("dns")): \(oc.dnsServers.joined(separator: ", "))") }
             print("  \(bold("transport")): \(oc.transport ?? "TLS")\(oc.cipher.map { " (\(safe($0)))" } ?? "")")
             print("  \(bold("transfer")): \(Format.bytes(oc.rxBytes)) received, \(Format.bytes(oc.txBytes)) sent")
@@ -525,9 +530,11 @@ func cmdCheck(_ args: Args) throws {
         }
         if OpenConnectFile.looksLikeProfile(text) {
             let profile = OpenConnectFile.parse(text)
-            if profile.profile == nil { failed = true }
+            // Routes and DNSDomains (issue #5), including that the kill switch can't be on with Routes.
+            let findings = profile.profile.map(ConfigReview.review(profile:)) ?? []
+            if profile.profile == nil || (args.has("--strict") && findings.contains { $0.level == .risk }) { failed = true }
             reports.append(FileReport(file: path, valid: profile.profile != nil, protocol: profile.profile == nil ? nil : "anyconnect",
-                                      diagnostics: profile.diagnostics.map(\.description), findings: []))
+                                      diagnostics: profile.diagnostics.map(\.description), findings: findings))
             continue
         }
         let result = WgQuick.parse(text)

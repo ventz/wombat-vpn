@@ -119,7 +119,8 @@ AnyConnect VPNs are a second engine with the same rules, in a separate process
   on CommonCrypto's AES block, checked against the published GCM vectors). The STRAP signing key
   goes to the extension with the session; libopenconnect signs the CONNECT's channel binding.
 - **What crosses to the extension:** the profile (no secret: server, group, username,
-  certificate fingerprints) as a 0600 root-only record like a wg-quick text, and the
+  certificate fingerprints, and the optional `Routes` and `DNSDomains`) as a 0600 root-only
+  record like a wg-quick text, and the
   `AnyConnectSession` (token, host, the IP address and leaf-certificate SHA-256 the sign-in
   saw). The session is validated, bound to the caller's uid and the profile revision, kept in
   memory only, refused if older than 10 minutes, and dropped when the tunnel stops (the stop
@@ -136,7 +137,15 @@ AnyConnect VPNs are a second engine with the same rules, in a separate process
 - **Routes and DNS** come from the gateway (`OpenConnectNetworkPlan`): validated, capped,
   excluding everything is ignored, and a family the gateway leaves out of a full tunnel is routed
   into the tunnel instead of leaking. "Full" is measured exactly as for WireGuard (Leak
-  protection, below).
+  protection, below). A profile's optional `Routes` and `DNSDomains` replace the gateway's split
+  lists (`OpenConnectIPInfo.applying(profile:)`) before that plan is made, on connect and on every
+  reconnect (the extension calls `OpenConnectNetworkPlan.make(_:profile:)` for both), so the same
+  checks apply. A family `Routes` lists nothing for then gets no routes of its own (only host
+  routes to the gateway's DNS servers, and all of it if `Routes` makes the other family a full
+  tunnel, the usual leak protection), and a family it lists that the gateway gave no address is
+  blocked behind a placeholder. The extension reads both keys from its own copy of the profile,
+  never from providerConfiguration: internal networks identify an organization as much as the
+  server name does. Only a flag that they are set goes there (`pr`, below).
 
 ## Trust boundaries
 
@@ -201,8 +210,40 @@ AnyConnect VPNs are a second engine with the same rules, in a separate process
   groups only (224.0.0.251/32, ff02::fb/128), never all of 224.0.0.0/4. It is stored as
   `ld` in providerConfiguration, and each extension checks the kill switch and local network
   again before it applies it.
-- **DNS:** with DNS servers set, all lookups go to them (`matchDomains = [""]`). The review warns
-  when a full tunnel sets no DNS, or when a DNS server is outside AllowedIPs.
+- **A profile's `Routes` and the kill switch** can't both be on: the kill switch would undo the
+  routes, and protecting only the listed networks would make it mean less than its name. The app
+  (Connection tab, editor, every save and connect, and the CLI's requests) and the extension each
+  refuse the combination, with the same message. While an edit that sets `Routes` is being saved,
+  turning the kill switch on is refused with a shorter message, and the save checks once more just
+  before it writes the configuration.
+- **A profile's `Routes` and `DNSDomains` are an extra feature, off by default** (Settings ›
+  General, `allowProfileRoutes` in the app's own defaults; no CLI command changes it). Off, the
+  app refuses a profile that sets either key on every way in, with one message
+  (`OpenConnectProfile.profileRoutesRefusal(allowed:)`): its import and the CLI's import request
+  (before the approval prompt), editor saves (`TunnelStore.update`), duplicate and restore (both
+  go through `addOpenConnect`), and connects from the app or the CLI. Turning the switch off is
+  refused while a VPN's saved profile sets either key, or a save of one is in progress: each such
+  save marks itself in the same main-actor step as it checks the switch, before its first await,
+  and `setAllowProfileRoutes` checks the saved profiles and those marks in one step too. It also
+  refuses while a VPN runs on a session the app started with either key, since the extension
+  applies its start's profile on every reconnect until the session ends
+  (`profileRoutingSessions`: set or cleared right after each start the app makes, kept by a start
+  without the keys while the earlier session is still up, never cleared on a disconnect notice,
+  which can arrive after the next start; a mark counts only while that VPN's
+  live status isn't disconnected or invalid; kept across app restarts, pruned with VPNs that are
+  gone), and while the VPNs aren't listed (before the first load, or after a failed one). The
+  setting is a plain default, so a process running as the user could change it without these
+  checks; turned off that way, the app only refuses more. When a restore of VPNs removed outside
+  Wombat is refused by the switch, the banner names each gateway and asks to turn the switch on
+  only for VPNs the user set up. When the app saves an AnyConnect VPN whose profile sets either
+  key it writes `pr` = true into providerConfiguration, and it removes `pr` when it saves one
+  without them. The extension refuses to start a profile with either key unless `pr` is true,
+  next to its kill switch check, so a start macOS makes on its own (no start options) is covered
+  too. `pr` only says that the keys are set.
+- **DNS:** with DNS servers set, all lookups go to them (`matchDomains = [""]`), except on an
+  AnyConnect split tunnel with split DNS (the gateway's, or the profile's `DNSDomains`), where only
+  those domains do. The review warns when a full tunnel sets no DNS, or when a DNS server is
+  outside AllowedIPs.
 - **Endpoint lookups under the kill switch:** with `includeAllNetworks`, macOS blocks the system
   resolver for the extension as soon as the tunnel starts. The app looks endpoint hostnames up
   just before starting and passes the IP addresses; the extension accepts only IP literals for

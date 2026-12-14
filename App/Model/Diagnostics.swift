@@ -26,6 +26,7 @@ enum Diagnostics {
         out.append("Created: \(ISO8601DateFormatter().string(from: Date()))")
         out.append("Wombat \(info?["CFBundleShortVersionString"] as? String ?? "?") (\(info?["CFBundleVersion"] as? String ?? "?")), macOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion), \(Self.machine)")
         out.append("Debug logging: \(Preferences.debugLoggingUntil.map { "on until \(ISO8601DateFormatter().string(from: $0))" } ?? "off")")
+        out.append("AnyConnect profiles' own routes (Settings › General): \(Preferences.allowProfileRoutes ? "on" : "off")")
         out.append("Server names and addresses: \(hideServers ? "hidden" : "shown")")
         out.append("")
         out.append("Network extensions")
@@ -117,8 +118,15 @@ enum Diagnostics {
             out.append("  Group: \(p.group == nil ? "not set" : "set"); user name: \(p.username == nil ? "not set" : "set"); client certificate: \(p.clientCertificate == nil ? "no" : "yes")")
             out.append("  Pinned server certificate: \(p.serverCertificate == nil ? "no" : "yes"); DTLS: \(p.dtls ? "on" : "off"); sign-in in the browser: \(p.usesBrowserSignIn ? "yes" : "no")")
             out.append("  User agent: \(p.userAgent ?? "default (\(AnyConnectXML.defaultUserAgent))")")
+            // The profile's own routing (issue #5), as counts: the networks and domains identify an organization.
+            if p.routes != nil || p.dnsDomains != nil {
+                out.append("  Routes: \(p.routes.map { "\($0.count) in the profile" } ?? "the gateway's"); DNS domains: \(p.dnsDomains.map { "\($0.count) in the profile" } ?? "the gateway's")")
+            }
             if let s = t.stats?.openConnect {
                 out.append("  Transport: \(s.transport ?? "?")\(s.cipher.map { ", \($0)" } ?? ""); full tunnel: \(s.fullTunnel ? "yes" : "no"); \(s.routes.count) route(s), \(s.dnsServers.count) DNS server(s)")
+                if s.routesFromProfile == true {
+                    out.append("  Routes in use: the profile's; the gateway's are ignored\(s.leakProtectionNote.map { "; \($0)" } ?? "")")
+                }
             }
         } else if t.isTailnet, let p = t.tailnetProfile {
             out.append("  Coordination server: \(p.displayServer); MagicDNS: \(p.acceptDNS ? "on" : "off")")

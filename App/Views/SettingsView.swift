@@ -41,6 +41,11 @@ private struct GeneralSettings: View {
     @AppStorage(Preferences.Key.confirmQuit) private var confirmQuit = true
     @AppStorage(Preferences.Key.openWindowAtLaunch) private var openWindowAtLaunch = true
     @AppStorage(Preferences.Key.notifyOnChange) private var notifyOnChange = false
+    /// Read here, changed only through the store, which may refuse to turn it off.
+    @AppStorage(Preferences.Key.allowProfileRoutes) private var allowProfileRoutes = false
+    @EnvironmentObject private var store: TunnelStore
+    /// Why the switch stayed on (the VPNs that still use it), for the alert.
+    @State private var profileRoutesRefusal: String?
 
     var body: some View {
         Form {
@@ -105,9 +110,24 @@ private struct GeneralSettings: View {
                         }
                     }
             }
+            // Issue #5: features that trade protection for flexibility, off unless turned on here.
+            Section {
+                Toggle(OpenConnectProfile.profileRoutesSetting, isOn: Binding(get: { allowProfileRoutes }, set: { on in
+                    do { try store.setAllowProfileRoutes(on) } catch { profileRoutesRefusal = error.localizedDescription }
+                }))
+            } header: {
+                Text("Extra features")
+            } footer: {
+                Text("Off by default. With it on, an AnyConnect profile's Routes and DNSDomains decide which networks and names use the VPN, in place of the gateway's, and the kill switch can't be on for such a VPN. See [Your own split tunnel](https://github.com/ventz/wombat-vpn/blob/main/docs/OPENCONNECT.md#your-own-split-tunnel-optional).")
+            }
             if let error { ErrorLabel(error) }
         }
         .formStyle(.grouped)
+        .alert("Can't turn this off yet", isPresented: Binding(get: { profileRoutesRefusal != nil }, set: { if !$0 { profileRoutesRefusal = nil } })) {
+            Button("OK") {}
+        } message: {
+            Text(profileRoutesRefusal ?? "")
+        }
     }
 }
 

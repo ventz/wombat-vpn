@@ -20,6 +20,8 @@ final class OpenConnectProvider: NEPacketTunnelProvider {
     private var claimedDevice: UtunClaim?
     private var tunnelID: String?
     private var plan: OpenConnectNetworkPlan?
+    /// The profile `plan` was made from; its Routes and DNSDomains replace the gateway's lists.
+    private var profile: OpenConnectProfile?
     private var gateway: String?
     private var connectedSince: Date?
     /// This start asked for debug logging (StartOption.debugLogging) until then: libopenconnect
@@ -154,6 +156,7 @@ final class OpenConnectProvider: NEPacketTunnelProvider {
     private func begin(id: String, revision: String?, token: UInt64?, handOffTimedOut: Bool, completionHandler: @escaping (Error?) -> Void) {
         let engine: OpenConnectEngine
         let session: AnyConnectSession
+        let profile: OpenConnectProfile
         var ownerChecked = false
         do {
             if isStopped { throw OpenConnectError.canceled }
@@ -165,8 +168,22 @@ final class OpenConnectProvider: NEPacketTunnelProvider {
                 throw handOffTimedOut ? timeoutError : OpenConnectError.outdatedCopy
             }
             let parsed = OpenConnectFile.parse(text)
-            guard let profile = parsed.profile else {
+            guard let parsedProfile = parsed.profile else {
                 throw OpenConnectError.invalidProfile(parsed.errors.map(\.description).joined(separator: "; "))
+            }
+            profile = parsedProfile
+            // Routes and DNSDomains are an extra feature, turned on in the app's Settings. This
+            // process can't read those, only what the app recorded when it saved the VPN with the
+            // switch on: refused without it, for every start, also one macOS makes on its own
+            // (issue #5).
+            let recorded = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?[ProviderConfigKey.profileRoutes] as? Bool == true
+            if profile.profileRoutesRefusal(allowed: recorded) != nil {
+                throw OpenConnectError.profileRoutesNotRecorded
+            }
+            // The kill switch would undo the profile's Routes, and must never mean less than its
+            // name: refused here too, for one set outside Wombat or by an older app (issue #5).
+            if profile.killSwitchRefusal(killSwitch: protocolConfiguration.includeAllNetworks) != nil {
+                throw OpenConnectError.killSwitchWithRoutes
             }
             guard let held = store.session(for: id, revision: revision, nonce: startNonce) else {
                 throw handOffTimedOut ? timeoutError : OpenConnectError.signInRequired
@@ -207,7 +224,8 @@ final class OpenConnectProvider: NEPacketTunnelProvider {
         let plan: OpenConnectNetworkPlan
         do {
             info = try engine.connect()  // blocking, on this provider's own queue
-            plan = try OpenConnectNetworkPlan.make(info)
+            // The profile's Routes and DNSDomains, if any, in place of the gateway's lists (issue #5).
+            plan = try OpenConnectNetworkPlan.make(info, profile: profile)
         } catch {
             teardown(id, engine)
             fail("Connection failed", error is OpenConnectNetworkPlan.Failure ? OpenConnectError.engine(error.localizedDescription) : error, completionHandler)
@@ -218,11 +236,14 @@ final class OpenConnectProvider: NEPacketTunnelProvider {
             return completionHandler(OpenConnectError.canceled)
         }
         self.plan = plan
-        engine.onReconnected = { [weak self] info in self?.reapply(info) }
+        self.profile = profile
+        // Every reconnect gets the same override, from this start's profile.
+        engine.onReconnected = { [weak self] info in self?.reapply(info, profile: profile) }
         // DTLS path MTU detection lowered the MTU: macOS must send smaller packets, or every one
         // above it is lost (pings pass, web traffic doesn't; seen on a real gateway, 2026-12-15).
-        engine.onMTUChanged = { [weak self] info in self?.reapply(info) }
-        note("Connected to the gateway; \(plan.ipv4Included.count + plan.ipv6Included.count) route(s), \(plan.dnsServers.count) DNS server(s)\(plan.blockedIPv6 ? ", IPv6 kept inside the tunnel" : "")")
+        engine.onMTUChanged = { [weak self] info in self?.reapply(info, profile: profile) }
+        note("Connected to the gateway; \(plan.ipv4Included.count + plan.ipv6Included.count) route(s), \(plan.dnsServers.count) DNS server(s)\(plan.blocksAllIPv6 ? ", IPv6 kept inside the tunnel" : "")")
+        for line in plan.notes(for: profile) { note(line) }
         if !plan.dropped.isEmpty {
             note("The gateway sent more than Wombat accepts. Left out: \(plan.dropped.joined(separator: "; ")).")
         }
@@ -332,9 +353,10 @@ final class OpenConnectProvider: NEPacketTunnelProvider {
         }
     }
 
-    /// After a reconnect the gateway may assign other settings; apply them if they changed.
-    private func reapply(_ info: OpenConnectIPInfo) {
-        guard let next = try? OpenConnectNetworkPlan.make(info) else {
+    /// After a reconnect the gateway may assign other settings; apply them, with the profile's
+    /// routing in place of its lists, if they changed.
+    private func reapply(_ info: OpenConnectIPInfo, profile: OpenConnectProfile) {
+        guard let next = try? OpenConnectNetworkPlan.make(info, profile: profile) else {
             note("The gateway's new settings are invalid; keeping the current ones")
             return
         }
@@ -361,7 +383,12 @@ final class OpenConnectProvider: NEPacketTunnelProvider {
                         self.cancelTunnelWithError(ProviderError.ns(OpenConnectError.networkSettings(error.localizedDescription)))
                         return
                     }
+                    let previous = self.plan
                     self.plan = next
+                    // What the profile's routing does can change with the gateway's settings (no
+                    // IPv6 address any more, say): the Log tab says so.
+                    let lines = next.notes(for: profile)
+                    if lines != previous?.notes(for: profile) { for line in lines { self.note(line) } }
                 }
             }
         }
@@ -492,6 +519,7 @@ final class OpenConnectProvider: NEPacketTunnelProvider {
         s.dnsServers = plan.dnsServers
         s.fullTunnel = plan.isFullTunnelIPv4 || plan.isFullTunnelIPv6
         s.routes = (plan.ipv4Included + (plan.blockedIPv6 ? [] : plan.ipv6Included)).prefix(64).map { "\($0.address)/\($0.prefixLength)" }
+        if let profile { s.recordProfile(profile, plan: plan) }  // the profile's Routes, marked as such
         s.gateway = gateway
         let transport = engine.transport
         s.transport = transport.name
@@ -602,6 +630,11 @@ enum OpenConnectError: LocalizedError {
     case networkSettings(String)
     case noTunnelDevice
     case notOwner
+    /// The kill switch is on and the profile sets Routes (issue #5).
+    case killSwitchWithRoutes
+    /// The profile sets Routes or DNSDomains, and the app didn't record its switch for them as on
+    /// when it saved the VPN (ProviderConfigKey.profileRoutes; issue #5).
+    case profileRoutesNotRecorded
 
     var errorDescription: String? {
         switch self {
@@ -619,6 +652,8 @@ enum OpenConnectError: LocalizedError {
         case .networkSettings(let s): return "Could not apply network settings: \(s)"
         case .noTunnelDevice: return "Could not find the tunnel device"
         case .notOwner: return "This VPN belongs to another user of this Mac"
+        case .killSwitchWithRoutes: return OpenConnectProfile.killSwitchRefusalMessage
+        case .profileRoutesNotRecorded: return OpenConnectProfile.profileRoutesNotRecordedMessage
         }
     }
 }

@@ -4,9 +4,14 @@ import TunnelCore
 import UserNotifications
 
 /// Appearance and behavior settings, stored in the app's own UserDefaults. None of them affect
-/// security: tunnels, on-demand rules and the kill switch run in the system either way.
+/// security (tunnels, on-demand rules and the kill switch run in the system either way), except
+/// `allowProfileRoutes`, an extra feature that trades protection for flexibility.
 enum Preferences {
     enum Key {
+        /// AnyConnect profiles may set their own Routes and DNSDomains (issue #5). Off by default.
+        /// It affects security: with it on, a profile can send traffic outside the VPN that the
+        /// gateway would carry, and such a VPN can't have the kill switch.
+        static let allowProfileRoutes = "allowProfileRoutes"
         static let showInDock = "showInDock"
         static let showInMenuBar = "showInMenuBar"
         static let menuBarShowsName = "menuBarShowsName"
@@ -31,6 +36,7 @@ enum Preferences {
             Key.openWindowAtLaunch: true,
             Key.notifyOnChange: false,
             Key.confirmQuit: true,
+            Key.allowProfileRoutes: false,
         ])
     }
 
@@ -42,6 +48,13 @@ enum Preferences {
     static var confirmQuit: Bool {
         get { defaults.bool(forKey: Key.confirmQuit) }
         set { defaults.set(newValue, forKey: Key.confirmQuit) }
+    }
+    /// Settings › General › Extra features. Read where profiles come in (import, saves, connect);
+    /// set only by `TunnelStore.setAllowProfileRoutes`, which won't turn it off while a VPN uses it.
+    /// No CLI command changes it.
+    static var allowProfileRoutes: Bool {
+        get { defaults.bool(forKey: Key.allowProfileRoutes) }
+        set { defaults.set(newValue, forKey: Key.allowProfileRoutes) }
     }
 
     /// Debug logging (Settings › Troubleshooting): more engine detail in the Log tab, for a

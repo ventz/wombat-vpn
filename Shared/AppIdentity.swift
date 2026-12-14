@@ -69,6 +69,11 @@ enum ProviderConfigKey {
     /// local devices can be discovered (GitHub issue #2). Off unless set; the extension honors it
     /// only with the kill switch on AND the local network allowed. Not a secret.
     static let localDiscovery = "ld"
+    /// AnyConnect: true when the app saved this VPN with a profile that sets Routes or DNSDomains,
+    /// which it does only with Settings › General's switch for them on (issue #5); absent
+    /// otherwise. The extension can't read the app's settings, so it refuses to start a profile
+    /// with either key without this. Says only that the keys are set, never what they list.
+    static let profileRoutes = "pr"
 }
 
 /// Keys of the options dictionary passed to `startVPNTunnel(options:)`.

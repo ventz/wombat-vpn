@@ -378,7 +378,7 @@ struct ImportCandidate: Identifiable {
             profile = OpenConnectFile.parse(text)
             certificateName = profile?.profile?.clientCertificate.map { ClientIdentities.item(sha256: $0)?.name ?? "not in your keychain" }
             parse = WgQuick.parse("")
-            findings = []
+            findings = profile?.profile.map(ConfigReview.review(profile:)) ?? []
         } else {
             profile = nil
             certificateName = nil
@@ -389,6 +389,9 @@ struct ImportCandidate: Identifiable {
     }
 
     var isValid: Bool { profile.map { $0.profile != nil } ?? (parse.configuration != nil) }
+    /// Why this AnyConnect profile can't be imported with Settings › General's switch for Routes
+    /// and DNSDomains in `allowed`'s state, or nil (issue #5). The store refuses it too.
+    func profileRoutesRefusal(allowed: Bool) -> String? { profile?.profile?.profileRoutesRefusal(allowed: allowed) }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {

@@ -76,6 +76,14 @@ struct ConnectionTab: View {
 
             Section {
                 Toggle("Kill switch", isOn: $protection.killSwitch)
+                    // Off only: never on together with the profile's Routes (issue #5), and the
+                    // reason sits right below rather than leaving an unexplained disabled switch.
+                    .disabled(routesRefuseKillSwitch && !protection.killSwitch)
+                    .accessibilityHint(routesRefuseKillSwitch ? killSwitchWithRoutes : "")
+                if routesRefuseKillSwitch {
+                    Text(killSwitchWithRoutes)
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Toggle("Allow local network", isOn: Binding(get: { protection.allowLAN }, set: { on in
                     protection.allowLAN = on
                     if !on { protection.allowDiscovery = false }  // never "on" while it can't apply
@@ -147,6 +155,15 @@ struct ConnectionTab: View {
                 await apply { try await store.setProtection(tunnel, value) }
             }
         }
+    }
+
+    /// The AnyConnect profile sets Routes, which the kill switch would undo (issue #5).
+    private var routesRefuseKillSwitch: Bool { tunnel.isOpenConnect && tunnel.profile?.refusesKillSwitch == true }
+    /// Why, and the way out from where the switch is: normally off (and disabled), or on when it
+    /// was set outside Wombat or by an older version.
+    private var killSwitchWithRoutes: String {
+        protection.killSwitch ? OpenConnectProfile.killSwitchRefusalMessage
+            : OpenConnectProfile.killSwitchConflict + " To use the kill switch, remove Routes from the profile (Config File, Edit…, then Advanced)."
     }
 
     private static let lanRisk = "Traffic to local addresses bypasses the tunnel, so a NAS or printer is reachable by IP, but on an untrusted Wi-Fi network it lets the network redirect some traffic (TunnelVision, LocalNet)."

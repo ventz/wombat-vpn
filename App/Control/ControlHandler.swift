@@ -71,6 +71,11 @@ final class ControlHandler {
             // like `down` (audits S2-M1, F-1, WOM-01, Q2-H1).
             var approved = Set<UUID>()
             if request.command == .up, !alreadyUp {
+                // Refused before any prompt, as the connect itself refuses them: Routes and
+                // DNSDomains need Settings › General's switch, and the kill switch would undo the
+                // profile's Routes (issue #5).
+                if let reason = t.profile?.profileRoutesRefusal(allowed: Preferences.allowProfileRoutes) { return .failure(reason) }
+                if let reason = t.profile?.killSwitchRefusal(killSwitch: t.proto?.includeAllNetworks == true) { return .failure(reason) }
                 let affected = store.tunnels.filter { $0 !== t && ($0.hasOnDemandSetting || $0.isKillSwitchActive) }
                 approved = Set(affected.map(\.id))
                 if !affected.isEmpty, !confirm(
@@ -121,6 +126,9 @@ final class ControlHandler {
             if OpenConnectFile.looksLikeProfile(text) {
                 let parsed = OpenConnectFile.parse(text)
                 guard let profile = parsed.profile else { return .failure(parsed.errors.map(\.description).joined(separator: "\n")) }
+                // Refused before the prompt, as the store refuses it: Routes and DNSDomains only with
+                // Settings › General's switch on, which the CLI can't change (issue #5).
+                if let reason = profile.profileRoutesRefusal(allowed: Preferences.allowProfileRoutes) { return .failure(reason) }
                 let name = TunnelName.sanitize(request.name ?? "VPN")
                 // Anyone able to run the CLI could add a VPN that later receives your sign-in, so
                 // the user sees which gateway it is.
@@ -135,7 +143,11 @@ final class ControlHandler {
                     detail.append("⚠︎ It signs in with your client certificate “\(String(name.prefix(80)))”. Only accept if this gateway should receive it.")
                 }
                 if let pin = profile.serverCertificate { detail.append("⚠︎ It pins a server certificate instead of using macOS trust. Only accept if you expected this.\n\(pin)") }
-                detail += ["", "You will sign in to this gateway when you connect it: make sure it's your organization's."]
+                // Its own routes and split DNS, with their warnings, before the user decides (issue
+                // #5), in what the alert's 1500 characters leave, so the closing line always fits.
+                let closing = ["", "You will sign in to this gateway when you connect it: make sure it's your organization's."]
+                detail += profile.routingApprovalLines(budget: 1500 - (detail + closing).joined(separator: "\n").count - 40)
+                detail += closing
                 guard confirm(title: "Add VPN “\(name)”?", detail: detail.joined(separator: "\n"), action: "Add VPN") else {
                     return declinedFailure("Import")
                 }
@@ -143,6 +155,9 @@ final class ControlHandler {
                     let t = try await store.addOpenConnect(name: name, text: text)
                     var r = Control.Response(ok: true)
                     r.tunnels = [summary(t)]
+                    // Only with Routes or DNSDomains: a plain profile's answer stays as it was.
+                    let findings = ConfigReview.review(profile: profile)
+                    if !findings.isEmpty { r.findings = findings }
                     return r
                 } catch {
                     return .failure(error.localizedDescription)
@@ -252,6 +267,9 @@ final class ControlHandler {
                     try await store.setOnDemand(t, rules)
                 } else {
                     guard let protection = request.protection else { return .failure("No protection settings given") }
+                    // Refused before any approval prompt: the kill switch would undo the profile's
+                    // Routes (issue #5). The store decides from the saved profile; this spares a prompt.
+                    if let reason = t.profile?.killSwitchRefusal(killSwitch: protection.killSwitch) { return .failure(reason) }
                     let current = Control.Protection(proto: t.proto).effective
                     let wanted = protection.effective
                     if current.killSwitch && !protection.killSwitch {
