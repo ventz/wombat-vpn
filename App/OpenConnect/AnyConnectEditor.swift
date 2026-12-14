@@ -9,6 +9,8 @@ struct AnyConnectEditor: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var store: TunnelStore
     @Environment(\.dismiss) private var dismiss
+    /// Settings › General's switch for Routes and DNS domains (issue #5).
+    @AppStorage(Preferences.Key.allowProfileRoutes) private var allowProfileRoutes = false
 
     @State private var name = "Work VPN"
     @State private var server = ""
@@ -19,6 +21,8 @@ struct AnyConnectEditor: View {
     @State private var userAgent = ""
     @State private var dtls = true
     @State private var ssoInBrowser = true
+    @State private var routes = ""
+    @State private var dnsDomains = ""
     @State private var identities: [ClientIdentities.Item] = []
     @State private var showAdvanced = false
     @State private var error: String?
@@ -37,14 +41,35 @@ struct AnyConnectEditor: View {
         add("UserAgent", userAgent)
         if !dtls { lines.append("DTLS = off") }
         if !ssoInBrowser { lines.append("SingleSignOn = window") }
+        add("Routes", routes)
+        add("DNSDomains", dnsDomains)
         return lines.joined(separator: "\n") + "\n"
     }
 
     private var result: OpenConnectFile.ParseResult { OpenConnectFile.parse(text) }
 
+    /// The kill switch is on and the Routes field is filled in: the two can't both be on (issue
+    /// #5), so Save waits for one of them to go. The store refuses it too.
+    private var routesConflictWithKillSwitch: Bool {
+        tunnel?.proto?.includeAllNetworks == true && !routes.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+    /// Under Routes while the kill switch is on: why, and the two ways out.
+    private static let killSwitchIsOn = OpenConnectProfile.killSwitchConflict
+        + " Turn the kill switch off in the Connection tab to use Routes, or clear Routes."
+
+    /// Routes or DNS domains is filled in.
+    private var routingFilled: Bool {
+        !routes.trimmingCharacters(in: .whitespaces).isEmpty || !dnsDomains.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+    /// Filled in while Settings › General's switch is off (it went off while this was open): Save
+    /// waits until both are cleared. The store refuses it too (issue #5).
+    private var routingWithoutSwitch: Bool { !allowProfileRoutes && routingFilled }
+    private static let switchIsOff = OpenConnectProfile.profileRoutesOffMessage + " Turn it on, or clear both fields to save."
+
     /// The profile's key names as the fields call them.
     private static let labels = ["Server": "Server", "Group": "Group", "Username": "Username", "ClientCertificate": "Client certificate",
-                                 "ServerCertificate": "Pinned server certificate", "UserAgent": "User agent", "DTLS": "DTLS"]
+                                 "ServerCertificate": "Pinned server certificate", "UserAgent": "User agent", "DTLS": "DTLS",
+                                 "Routes": "Routes", "DNSDomains": "DNS domains"]
 
     /// Each parse error belongs to the field its line came from (the text is generated one key
     /// per line), worded with the field's label rather than the profile's key (A5-M3).
@@ -53,7 +78,8 @@ struct AnyConnectEditor: View {
         var errors: [String: String] = [:]
         // "#" starts a comment in a profile, so the rest of the value would be lost without a
         // word (quality-6 L8).
-        for (key, value) in [("Server", server), ("Group", group), ("Username", username), ("ServerCertificate", pin), ("UserAgent", userAgent)]
+        for (key, value) in [("Server", server), ("Group", group), ("Username", username), ("ServerCertificate", pin), ("UserAgent", userAgent),
+                             ("Routes", routes), ("DNSDomains", dnsDomains)]
         where value.contains("#") {
             errors[key] = "\(Self.labels[key] ?? key) can't contain “#”"
         }
@@ -129,11 +155,32 @@ struct AnyConnectEditor: View {
                         Text("With a pinned certificate, sign-in always uses Wombat's window: a browser can't check the pin.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
+                    // Issue #5: the profile's own split tunnel, in place of the gateway's. An extra
+                    // feature: offered with its switch on, or to clear what is filled in without it.
+                    if allowProfileRoutes || routingFilled {
+                        TextField("Routes", text: $routes, prompt: Text("Optional: 192.0.2.0/24, 2001:db8::/32"))
+                            .font(.body.monospaced())
+                            .accessibilityHint(fieldErrors["Routes"] ?? (routesConflictWithKillSwitch ? Self.killSwitchIsOn : routingWithoutSwitch ? Self.switchIsOff : ""))
+                        fieldError("Routes")
+                        if routesConflictWithKillSwitch { ErrorLabel(Self.killSwitchIsOn).font(.caption) }
+                        TextField("DNS domains", text: $dnsDomains, prompt: Text("Optional: example.edu"))
+                            .accessibilityHint(fieldErrors["DNSDomains"] ?? (routingWithoutSwitch ? Self.switchIsOff : ""))
+                        fieldError("DNSDomains")
+                        if routingWithoutSwitch { ErrorLabel(Self.switchIsOff).font(.caption) }
+                        Text("Routes replaces the gateway's: only these networks go through the VPN, other traffic leaves without it, and the kill switch can't be on. DNS domains: on a split tunnel, only these names use the VPN's DNS; every other name uses your network's. Leave both empty to use the gateway's.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Text("To choose this VPN's own routes and DNS domains in place of the gateway's, turn on “\(OpenConnectProfile.profileRoutesSetting)” in Settings › General.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             }
             .formStyle(.grouped)
-            if result.profile != nil {
+            if let profile = result.profile {
                 SuccessLabel("Valid. You sign in each time you connect.")
+                // The kill-switch finding is already the error under Routes when that applies.
+                ProfileFindingsList(findings: ConfigReview.review(profile: profile)
+                    .filter { !routesConflictWithKillSwitch || $0.code != "kill-switch-unavailable" })
             }
             if let error { ErrorLabel(error) }
             HStack {
@@ -141,7 +188,8 @@ struct AnyConnectEditor: View {
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button(tunnel == nil ? "Add VPN" : "Save") { Task { await save() } }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(saving || result.profile == nil || !fieldErrors.isEmpty || (tunnel == nil && TunnelName.sanitize(name).isEmpty))
+                    .disabled(saving || result.profile == nil || !fieldErrors.isEmpty || routesConflictWithKillSwitch || routingWithoutSwitch
+                              || (tunnel == nil && TunnelName.sanitize(name).isEmpty))
             }
         }
         .padding(20)
@@ -167,7 +215,9 @@ struct AnyConnectEditor: View {
         userAgent = profile.userAgent ?? ""
         dtls = profile.dtls
         ssoInBrowser = profile.ssoInBrowser
-        showAdvanced = !pin.isEmpty || !userAgent.isEmpty || !dtls || !ssoInBrowser
+        routes = profile.routes?.map(\.description).joined(separator: ", ") ?? ""
+        dnsDomains = profile.dnsDomains?.joined(separator: ", ") ?? ""
+        showAdvanced = !pin.isEmpty || !userAgent.isEmpty || !dtls || !ssoInBrowser || !routes.isEmpty || !dnsDomains.isEmpty
     }
 
     private func save() async {

@@ -465,7 +465,13 @@ struct AnyConnectCards: View {
             Card(title: "Connection", systemImage: "network") {
                 if let v4 = status.ipv4 { InfoRow(label: "IPv4 address", value: v4, monospaced: true, copyable: true) }
                 if let v6 = status.ipv6 { InfoRow(label: "IPv6 address", value: v6, monospaced: true, copyable: true) }
-                InfoRow(label: "Routes", value: status.fullTunnel ? "All traffic" : status.routes.prefix(12).joined(separator: ", ") + (status.routes.count > 12 ? " (+\(status.routes.count - 12) more)" : ""), monospaced: !status.fullTunnel)
+                // The profile's routes are listed, as `wombat show` lists them: a list that counts
+                // as a full tunnel can still leave part of a family outside (issue #5).
+                let allTraffic = status.fullTunnel && status.routesFromProfile != true
+                InfoRow(label: "Routes", value: allTraffic ? "All traffic" : status.routes.isEmpty ? "None" : status.routes.prefix(12).joined(separator: ", ") + (status.routes.count > 12 ? " (+\(status.routes.count - 12) more)" : ""), monospaced: !allTraffic && !status.routes.isEmpty)
+                if status.routesFromProfile == true {
+                    InfoRow(label: "Routes from", value: "The profile; the gateway's routes are ignored" + (status.leakProtectionNote.map { ". \($0)" } ?? ""))
+                }
                 if !status.dnsServers.isEmpty { InfoRow(label: "DNS", value: status.dnsServers.joined(separator: ", "), monospaced: true) }
                 if let gateway = status.gateway { InfoRow(label: "Gateway address", value: gateway, monospaced: true) }
                 if let cipher = status.cipher { InfoRow(label: "Encryption", value: "\(status.transport ?? "TLS"): \(cipher)", monospaced: true) }

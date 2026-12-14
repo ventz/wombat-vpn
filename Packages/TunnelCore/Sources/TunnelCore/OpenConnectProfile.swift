@@ -11,6 +11,8 @@ import Foundation
 ///     ClientCertificate = sha256:3f2a…
 ///     ServerCertificate = sha256:9b1c…
 ///     DTLS = on
+///     Routes = 192.0.2.0/24, 2001:db8::/32
+///     DNSDomains = example.edu
 public struct OpenConnectProfile: Equatable, Sendable {
     /// The gateway, https only. A path selects a group URL (`https://vpn.example.edu/staff`).
     public var server: URL
@@ -31,6 +33,13 @@ public struct OpenConnectProfile: Equatable, Sendable {
     /// Single sign-on in the default browser when the gateway allows it (passkeys, password
     /// managers, an existing identity-provider session); off: always Wombat's sign-in window.
     public var ssoInBrowser: Bool
+    /// `Routes`: the networks that go through the tunnel, replacing the gateway's split-include and
+    /// split-exclude lists (issue #5). nil: the gateway decides. Never empty; networks without host
+    /// bits, no duplicates, at most OpenConnectNetworkPlan.maxRoutes.
+    public var routes: [IPAddressRange]?
+    /// `DNSDomains`: split-DNS domains (validated, lowercase), replacing the gateway's split-DNS
+    /// list. nil: the gateway's. Never empty, at most OpenConnectNetworkPlan.maxDomains.
+    public var dnsDomains: [String]?
 
     /// Whether sign-in may go through the default browser. Never with a pinned certificate: the
     /// browser knows nothing of the pin, so it would post the SAML assertion to whoever answered
@@ -38,7 +47,8 @@ public struct OpenConnectProfile: Equatable, Sendable {
     public var usesBrowserSignIn: Bool { ssoInBrowser && serverCertificate == nil }
 
     public init(server: URL, group: String? = nil, username: String? = nil, clientCertificate: String? = nil,
-                serverCertificate: String? = nil, userAgent: String? = nil, dtls: Bool = true, ssoInBrowser: Bool = true) {
+                serverCertificate: String? = nil, userAgent: String? = nil, dtls: Bool = true, ssoInBrowser: Bool = true,
+                routes: [IPAddressRange]? = nil, dnsDomains: [String]? = nil) {
         self.server = server
         self.group = group
         self.username = username
@@ -47,7 +57,21 @@ public struct OpenConnectProfile: Equatable, Sendable {
         self.userAgent = userAgent
         self.dtls = dtls
         self.ssoInBrowser = ssoInBrowser
+        self.routes = routes
+        self.dnsDomains = dnsDomains
     }
+
+    /// The kill switch sends all traffic into the tunnel, which would undo `routes`: the two can't
+    /// both be on (issue #5).
+    public var refusesKillSwitch: Bool { routes != nil }
+    /// Why, alone: for where the kill switch is already off (the import review, `wombat check`).
+    public static let killSwitchConflict = "The kill switch can't be on while the profile sets Routes: the kill switch sends all traffic into the tunnel, which would undo the profile's routes."
+    /// Why, and what to do: for whoever has the kill switch on, or asks for it.
+    public static let killSwitchRefusalMessage = killSwitchConflict + " Turn the kill switch off to use Routes, or remove Routes to use the kill switch."
+    /// Why this profile can't have the kill switch in `killSwitch`'s state, or nil (issue #5). The
+    /// one rule every path applies (the app's setter, the CLI, an edit, connect, the extension);
+    /// turning the kill switch off is never refused.
+    public func killSwitchRefusal(killSwitch: Bool) -> String? { killSwitch && refusesKillSwitch ? Self.killSwitchRefusalMessage : nil }
 
     /// The gateway's host name (or IP literal, without brackets).
     public var host: String { server.host(percentEncoded: false) ?? "" }
@@ -98,7 +122,7 @@ public enum OpenConnectFile {
         var inSection = false
         var sections = 0
         var values: [String: (value: String, line: Int)] = [:]
-        let known: Set<String> = ["server", "group", "username", "clientcertificate", "servercertificate", "useragent", "dtls", "singlesignon"]
+        let known: Set<String> = ["server", "group", "username", "clientcertificate", "servercertificate", "useragent", "dtls", "singlesignon", "routes", "dnsdomains"]
 
         let text = text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
         for (index, rawLine) in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).enumerated() {
@@ -187,11 +211,38 @@ public enum OpenConnectFile {
             }
         }
 
+        // Lists, so not capped at maxFieldLength: their entry caps and maxBytes bound them.
+        var routes: [IPAddressRange]?
+        if let (value, line) = values["routes"] {
+            switch parseRoutes(value) {
+            case .success(let list): routes = list
+            case .failure(let problem): error(line, problem.message)
+            }
+        }
+        var dnsDomains: [String]?
+        if let (value, line) = values["dnsdomains"] {
+            switch parseDNSDomains(value) {
+            case .success(let list): dnsDomains = list
+            case .failure(let problem): error(line, problem.message)
+            }
+        }
+
         guard diagnostics.allSatisfy({ $0.severity != .error }), let server else {
             return ParseResult(profile: nil, diagnostics: diagnostics)
         }
         let profile = OpenConnectProfile(server: server, group: group, username: username, clientCertificate: client,
-                                         serverCertificate: pin, userAgent: userAgent, dtls: dtls, ssoInBrowser: ssoInBrowser)
+                                         serverCertificate: pin, userAgent: userAgent, dtls: dtls, ssoInBrowser: ssoInBrowser,
+                                         routes: routes, dnsDomains: dnsDomains)
+        // The canonical text can be longer than the input ("/32" added to a bare address, ", "
+        // for ","): refused when over maxBytes, so every accepted profile can be written out and
+        // read back (by the extension's store too).
+        if routes != nil || dnsDomains != nil, serialize(profile).utf8.count > maxBytes {
+            let keys = routes == nil ? "DNSDomains makes" : dnsDomains == nil ? "Routes makes" : "Routes and DNSDomains make"
+            let entries = routes == nil ? "domains" : dnsDomains == nil ? "networks" : "networks or domains"
+            error(values["routes"]?.line ?? values["dnsdomains"]?.line,
+                  "\(keys) the profile longer than \(maxBytes / 1024) KB once written out: list fewer \(entries)")
+            return ParseResult(profile: nil, diagnostics: diagnostics)
+        }
         return ParseResult(profile: profile, diagnostics: diagnostics)
     }
 
@@ -204,6 +255,8 @@ public enum OpenConnectFile {
         if let v = p.userAgent { lines.append("UserAgent = \(v)") }
         if !p.dtls { lines.append("DTLS = off") }
         if !p.ssoInBrowser { lines.append("SingleSignOn = window") }
+        if let v = p.routes { lines.append("Routes = \(v.map(\.description).joined(separator: ", "))") }
+        if let v = p.dnsDomains { lines.append("DNSDomains = \(v.joined(separator: ", "))") }
         return lines.joined(separator: "\n") + "\n"
     }
 

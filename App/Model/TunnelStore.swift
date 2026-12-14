@@ -329,6 +329,20 @@ final class TunnelStore: ObservableObject {
         didSet { UserDefaults.standard.set(pendingHandOff.map(\.uuidString), forKey: "pendingHandOff") }
     }
 
+    /// AnyConnect VPNs whose latest session the app started with a profile that sets Routes or
+    /// DNSDomains (issue #5). The extension keeps that profile, on every reconnect too, until the
+    /// session ends, even after an edit removes the keys and the reconnect is canceled:
+    /// setAllowProfileRoutes() won't turn the switch off while one of them is up. Rewritten at
+    /// every start, in the same step (kept while the earlier session is still up; only the app
+    /// starts an AnyConnect session: a start without its nonce gets no sign-in), so a mark left
+    /// from a session that has ended does no harm: the
+    /// check also needs the VPN to be up. Not dropped on a disconnect notice, which can arrive
+    /// after the next start. Ids only, kept across app restarts, since a VPN keeps running while
+    /// Wombat is closed; pruned with the VPNs that are gone.
+    private var profileRoutingSessions: Set<UUID> = Set((UserDefaults.standard.stringArray(forKey: "profileRoutingSessions") ?? []).compactMap(UUID.init(uuidString:))) {
+        didSet { UserDefaults.standard.set(profileRoutingSessions.map(\.uuidString), forKey: "profileRoutingSessions") }
+    }
+
     init() {
         // An extension that keeps dropping the connection is queued like one that isn't running,
         // but shown (security-8 L1); an answer later clears it (syncPass).
@@ -514,6 +528,7 @@ final class TunnelStore: ObservableObject {
             // failed add), so nothing waits for them forever (quality-3).
             let existing = Set(tunnels.map(\.id))
             if !pendingHandOff.isSubset(of: existing) { pendingHandOff.formIntersection(existing) }
+            if !profileRoutingSessions.isSubset(of: existing) { profileRoutingSessions.formIntersection(existing) }
             loadError = nil
             // Every configuration with a tunnel id counts as existing, shown or not (another
             // account's, one we skipped): only a tunnel with no configuration at all is offered.
@@ -684,9 +699,17 @@ final class TunnelStore: ObservableObject {
         guard let profile = parsed.profile else {
             throw StoreError.invalid(parsed.errors.map(\.description).joined(separator: "\n"))
         }
+        // Routes and DNSDomains only with Settings › General's switch on (issue #5). The app's and
+        // the CLI's imports, duplicate and restore all come through here.
+        if let reason = profile.profileRoutesRefusal(allowed: Preferences.allowProfileRoutes) { throw StoreError.invalid(reason) }
         needsOpenConnect?()
         let name = TunnelName.unique(TunnelName.sanitize(requested), existing: tunnels.map(\.name))
         let id = UUID()
+        // Marked in the same step as the check above, before the first await: the switch can't be
+        // turned off until this VPN is saved and listed.
+        let savesRouting = profile.setsRoutingKeys
+        if savesRouting { profileRoutingSaves.append((id: id, name: name)) }
+        defer { if savesRouting, let i = profileRoutingSaves.firstIndex(where: { $0.id == id }) { profileRoutingSaves.remove(at: i) } }
         let canonical = OpenConnectFile.serialize(profile)
         let reference = try ConfigKeychain.store(canonical, tunnelID: id, name: name, kind: .openConnect)
         let revision = UUID().uuidString
@@ -701,14 +724,18 @@ final class TunnelStore: ObservableObject {
         let proto = NETunnelProviderProtocol()
         proto.providerBundleIdentifier = AppIdentity.openConnectExtensionBundleID
         proto.passwordReference = reference
-        proto.providerConfiguration = [ProviderConfigKey.formatVersion: 1, ProviderConfigKey.tunnelID: id.uuidString,
-                                       ProviderConfigKey.ownerUID: NSNumber(value: getuid()),
-                                       ProviderConfigKey.revision: revision,
-                                       ProviderConfigKey.onDemand: false]
+        var configuration: [String: Any] = [ProviderConfigKey.formatVersion: 1, ProviderConfigKey.tunnelID: id.uuidString,
+                                            ProviderConfigKey.ownerUID: NSNumber(value: getuid()),
+                                            ProviderConfigKey.revision: revision,
+                                            ProviderConfigKey.onDemand: false]
+        // For the extension, which refuses Routes and DNSDomains without it (issue #5).
+        if savesRouting { configuration[ProviderConfigKey.profileRoutes] = true }
+        proto.providerConfiguration = configuration
         proto.serverAddress = Self.neutralServerAddress  // SEC-9
-        // The gateway decides the routes when it connects, so the kill switch starts off: with a
-        // split-tunnel VPN it would send everything to a gateway that drops it. Users turn it on
-        // per VPN when the gateway takes all traffic.
+        // The gateway (or the profile's Routes) decides the routes when it connects, so the kill
+        // switch starts off: with a split-tunnel VPN it would send everything to a gateway that
+        // drops it. Users turn it on per VPN when the gateway takes all traffic, never with Routes
+        // (issue #5). Duplicate and restore come through here too, so they start off as well.
         return try await save(proto, name: name, id: id, reference: reference)
     }
 
@@ -797,11 +824,21 @@ final class TunnelStore: ObservableObject {
         return tunnels.first { $0.id == id } ?? Tunnel(manager: manager, id: id)
     }
 
+    /// AnyConnect VPNs that update() is saving with a profile that sets Routes, once per save in
+    /// progress: setProtection() won't turn their kill switch on meanwhile (issue #5).
+    private var routesSaves: [UUID] = []
+    /// AnyConnect VPNs that update() or addOpenConnect() is saving with a profile that sets Routes
+    /// or DNSDomains, once per save in progress, by the name the user knows them by:
+    /// setAllowProfileRoutes() won't turn the switch for them off meanwhile (issue #5). Each save
+    /// marks itself in the same step as it checks the switch, before its first await.
+    private var profileRoutingSaves: [(id: UUID, name: String)] = []
+
     /// Replaces a tunnel's config text (and optionally its name).
     func update(_ tunnel: Tunnel, name: String? = nil, text requested: String) async throws {
         var text = requested
         let server: String
         var becomesFull = false
+        var openConnect: OpenConnectProfile?
         if tunnel.isOpenConnect {
             let parsed = OpenConnectFile.parse(text)
             guard let profile = parsed.profile else {
@@ -809,6 +846,7 @@ final class TunnelStore: ObservableObject {
             }
             text = OpenConnectFile.serialize(profile)
             server = Self.neutralServerAddress
+            openConnect = profile
         } else {
             let parsed = WgQuick.parse(text)
             guard let config = parsed.configuration else {
@@ -819,8 +857,23 @@ final class TunnelStore: ObservableObject {
             // tunnel imported new (review NEW-10). One that was already full keeps its setting.
             becomesFull = config.isFullTunnel && tunnel.configuration?.isFullTunnel == false
         }
+        // Routes and DNSDomains only with Settings › General's switch on (issue #5). Checked and
+        // marked in one step, before the first await: the switch can't be turned off until this
+        // save is over, and after it setAllowProfileRoutes() finds them in the saved profile.
+        if let reason = openConnect?.profileRoutesRefusal(allowed: Preferences.allowProfileRoutes) { throw StoreError.invalid(reason) }
+        let savesRouting = openConnect?.setsRoutingKeys == true
+        if savesRouting { profileRoutingSaves.append((id: tunnel.id, name: tunnel.name)) }
+        defer { if savesRouting, let i = profileRoutingSaves.firstIndex(where: { $0.id == tunnel.id }) { profileRoutingSaves.remove(at: i) } }
         try await tunnel.manager.loadFromPreferences()
         guard let proto = tunnel.proto else { throw StoreError.invalid("Tunnel has no protocol configuration") }
+        // Routes can't be saved while the kill switch is on (issue #5), and the kill switch is
+        // never turned off here: that needs Touch ID. Before anything is stored, so nothing to undo.
+        if let reason = openConnect?.killSwitchRefusal(killSwitch: proto.includeAllNetworks) { throw StoreError.invalid(reason) }
+        // Until this save ends, setProtection() won't turn the kill switch on: it reads the saved
+        // profile, which still lacks these Routes while the extension's copy is stored.
+        let savesRoutes = openConnect?.refusesKillSwitch == true
+        if savesRoutes { routesSaves.append(tunnel.id) }
+        defer { if savesRoutes, let i = routesSaves.firstIndex(of: tunnel.id) { routesSaves.remove(at: i) } }
         let newName = name.map { TunnelName.unique(TunnelName.sanitize($0), existing: tunnels.filter { $0 !== tunnel }.map(\.name)) } ?? tunnel.name
         let oldReference = proto.passwordReference
         let oldName = tunnel.manager.localizedDescription
@@ -846,6 +899,15 @@ final class TunnelStore: ObservableObject {
             proto.serverAddress = server
             var providerConfiguration = proto.providerConfiguration ?? [:]
             providerConfiguration[ProviderConfigKey.revision] = revision
+            // For the extension, which refuses Routes and DNSDomains without it; gone once the
+            // profile has neither (issue #5). The rollback below restores the old value.
+            if tunnel.isOpenConnect {
+                if savesRouting {
+                    providerConfiguration[ProviderConfigKey.profileRoutes] = true
+                } else {
+                    providerConfiguration.removeValue(forKey: ProviderConfigKey.profileRoutes)
+                }
+            }
             proto.providerConfiguration = providerConfiguration
             if becomesFull && !proto.includeAllNetworks {
                 proto.includeAllNetworks = true
@@ -853,6 +915,11 @@ final class TunnelStore: ObservableObject {
                 proto.enforceRoutes = false
             }
             tunnel.manager.localizedDescription = newName
+            // Checked again against the manager's current setting, in case the kill switch went
+            // on during the awaits above; the rollback below undoes the rest (issue #5).
+            if let reason = openConnect?.killSwitchRefusal(killSwitch: proto.includeAllNetworks || tunnel.proto?.includeAllNetworks == true) {
+                throw StoreError.invalid(reason)
+            }
             try await tunnel.manager.saveToPreferences()
         } catch {
             // Roll everything back: in-memory manager, keychain, extension copy.
@@ -916,29 +983,41 @@ final class TunnelStore: ObservableObject {
 
     /// Adds each one again from its keychain copy, as a new VPN with the defaults of an import
     /// (a full tunnel gets the kill switch again; on-demand stays off), then drops the old
-    /// items. Clicked in the app only: the CLI can't trigger it. Returns the names that failed.
-    func restoreRemoved() async -> [String] {
+    /// items. Clicked in the app only: the CLI can't trigger it. Returns the ones that failed, with
+    /// why.
+    func restoreRemoved() async -> [RestoreFailure] {
         guard !handlingRemoved else { return [] }
         handlingRemoved = true
         defer { handlingRemoved = false }
-        var failed: [String] = []
+        var failed: [RestoreFailure] = []
         for removed in removedConfigs {
+            var gateway: String?
             do {
                 let text = try ConfigKeychain.read(removed.newest)
                 switch removed.kind {
                 case .tailnet: try await addTailnet(name: removed.name, text: text)
-                case .openConnect: try await addOpenConnect(name: removed.name, text: text)
+                case .openConnect:
+                    gateway = OpenConnectFile.parse(text).profile?.displayServer
+                    try await addOpenConnect(name: removed.name, text: text)
                 case .wireGuard: try await add(name: removed.name, text: text)
                 }
                 removed.references.forEach(ConfigKeychain.delete)
                 log.notice("Restored a VPN removed outside Wombat")
             } catch {
                 log.error("Restoring a removed VPN failed: \(error.localizedDescription, privacy: .public)")
-                failed.append(removed.name)
+                failed.append(RestoreFailure(name: removed.name, reason: error.localizedDescription, gateway: gateway))
             }
         }
         await reload()
         return failed
+    }
+
+    /// A VPN restoreRemoved() couldn't add back, the error's text, and an AnyConnect profile's
+    /// gateway when it could be read (the banner names it for a profile the switch refused).
+    struct RestoreFailure {
+        let name: String
+        let reason: String
+        let gateway: String?
     }
 
     /// Deletes the keychain copies of the removed VPNs: they won't be offered again.
@@ -1108,6 +1187,10 @@ final class TunnelStore: ObservableObject {
         guard let signIn else { throw StoreError.invalid("Sign-in isn't available") }
         needsOpenConnect?()
         if let blocker = await openConnectBlocker?() { throw StoreError.invalid(blocker) }
+        // Before the sign-in, so nobody approves a Duo push for a connect that can't start (issue
+        // #5); the extension refuses both too.
+        if let reason = profile.profileRoutesRefusal(allowed: Preferences.allowProfileRoutes) { throw StoreError.invalid(reason) }
+        if let reason = profile.killSwitchRefusal(killSwitch: tunnel.proto?.includeAllNetworks == true) { throw StoreError.invalid(reason) }
         var revisionAtStart = Self.revision(tunnel)
         var session: AnyConnectSession
         do {
@@ -1171,13 +1254,18 @@ final class TunnelStore: ObservableObject {
         // The profile text for the backup route, read with the revision it belongs to (review
         // security-11 L3); an edit after this makes the extension refuse the mismatch.
         let profileText = tunnel.proto?.passwordReference.flatMap { try? ConfigKeychain.read($0) }
+        // This session will carry the profile's Routes or DNSDomains (issue #5): either copy says
+        // so, to be safe. Recorded right after each start below, in the same step.
+        let startsWithRouting = profile.setsRoutingKeys || profileText.flatMap { OpenConnectFile.parse($0).profile }?.setsRoutingKeys == true
         #if WOMBAT_TEST_BACKUP_HANDOFF
         // Test builds only (scripts/build-signed.sh): hand over ONLY by provider message, as when
         // macOS left the extension without its XPC service.
         log.notice("Test build: handing \(tunnel.name, privacy: .public) over by provider message only")
         options[StartOption.awaitHandOff] = true as NSNumber
         let testStart = tunnel.markStart()
+        let testEarlierRoutes = earlierSessionStillRoutes(tunnel)
         try tunnel.manager.connection.startVPNTunnel(options: options)
+        markProfileRouting(tunnel, startsWithRouting, earlierStillRoutes: testEarlierRoutes)
         tunnel.lastError = nil
         Task { await providerHandOff(tunnel, start: testStart, session: session, revision: revision, profile: profileText) }
         return
@@ -1196,12 +1284,34 @@ final class TunnelStore: ObservableObject {
             try await ExtensionSecrets.storeSession(id: tunnel.id, revision: revision, session: session)
         }
         let start = tunnel.markStart()
+        let earlierRoutes = earlierSessionStillRoutes(tunnel)
         try tunnel.manager.connection.startVPNTunnel(options: options)
+        markProfileRouting(tunnel, startsWithRouting, earlierStillRoutes: earlierRoutes)
         tunnel.lastError = nil
         if wakesExtension {
             Task { await handOffAfterLaunch(tunnel, start: start, session: session, revision: revision) }
             Task { await providerHandOff(tunnel, start: start, session: session, revision: revision, profile: profileText) }
         }
+    }
+
+    /// Records whether the session just started carries the profile's Routes or DNSDomains
+    /// (`profileRoutingSessions`, issue #5). Called right after the start, with no await in between,
+    /// so setAllowProfileRoutes() never sees the new session unmarked. A start without them clears
+    /// the mark only if the earlier session was down just before it (`earlierSessionStillRoutes`):
+    /// one still disconnecting (a reconnect waits at most 12 s) routes by the keys until it ends,
+    /// so its mark stays, and the next start rewrites it. A start that throws leaves the mark as it was.
+    private func markProfileRouting(_ tunnel: Tunnel, _ carries: Bool, earlierStillRoutes: Bool) {
+        if carries {
+            profileRoutingSessions.insert(tunnel.id)
+        } else if !earlierStillRoutes, profileRoutingSessions.contains(tunnel.id) {
+            profileRoutingSessions.remove(tunnel.id)
+        }
+    }
+
+    /// A marked earlier session of this VPN is still up (live status), read right before a start.
+    private func earlierSessionStillRoutes(_ tunnel: Tunnel) -> Bool {
+        OpenConnectProfile.sessionStillRoutes(marked: profileRoutingSessions.contains(tunnel.id),
+                                              status: Tunnel.ruleStatus(tunnel.manager.connection.status))
     }
 
     /// The backup hand-off (`ProviderHandOff`): the profile and this start's session as a provider
@@ -1410,6 +1520,18 @@ final class TunnelStore: ObservableObject {
         }
         try await tunnel.manager.loadFromPreferences()
         guard let proto = tunnel.proto else { return }
+        // The kill switch would undo an AnyConnect profile's Routes (issue #5). Decided from the
+        // saved profile, not the cached one, which lags behind an edit being saved. An unreadable
+        // profile isn't refused: that would deny the stronger protection, and such a VPN can't
+        // connect anyway.
+        if tunnel.isOpenConnect,
+           let reason = tunnel.savedText.flatMap({ OpenConnectFile.parse($0).profile })?.killSwitchRefusal(killSwitch: protection.killSwitch) {
+            throw StoreError.invalid(reason)
+        }
+        // An edit with Routes is being saved (update()): the saved profile may not have them yet.
+        if protection.killSwitch, routesSaves.contains(tunnel.id) {
+            throw StoreError.invalid("The kill switch can't be on while Routes is being saved")
+        }
         proto.includeAllNetworks = protection.killSwitch
         proto.excludeLocalNetworks = protection.allowLAN
         proto.enforceRoutes = !protection.killSwitch && protection.allowLAN && tunnel.canAllowLANWithoutKillSwitch
@@ -1418,6 +1540,34 @@ final class TunnelStore: ObservableObject {
         proto.providerConfiguration = providerConfiguration
         try await tunnel.manager.saveToPreferences()
         await reload()
+    }
+
+    // MARK: Settings › General › Extra features
+
+    /// The switch for AnyConnect profiles' own Routes and DNSDomains (issue #5). Turning it on
+    /// always works. Turning it off is refused while a VPN's saved profile sets either key, or one
+    /// is being saved with them (`profileRoutingSaves`): that VPN could then neither connect nor be
+    /// saved. It is refused too while a VPN is connected on a session that started with them
+    /// (`profileRoutingSessions`), which keeps routing by them until it ends, and while the VPNs
+    /// aren't listed (before the first load, or after a failed one), when nothing can be told.
+    /// Checked and set in one step on the main actor, so no save or start comes in between; the
+    /// alert names the VPNs, and the switch stays on.
+    func setAllowProfileRoutes(_ on: Bool) throws {
+        if !on {
+            // The saved profiles, not the cached ones, which lag behind an edit being saved.
+            let using = tunnels.filter { $0.isOpenConnect && $0.savedText.flatMap({ OpenConnectFile.parse($0).profile })?.setsRoutingKeys == true }
+            // Read live, and until it is down: a session that is disconnecting still routes.
+            let connected = tunnels.filter {
+                $0.isOpenConnect && OpenConnectProfile.sessionStillRoutes(marked: profileRoutingSessions.contains($0.id),
+                                                                          status: Tunnel.ruleStatus($0.manager.connection.status))
+            }
+            if let reason = OpenConnectProfile.profileRoutesTurnOffRefusal(vpns: using.map(\.name) + profileRoutingSaves.map(\.name),
+                                                                           connected: connected.map(\.name), listed: loaded && loadError == nil) {
+                throw StoreError.invalid(reason)
+            }
+        }
+        Preferences.allowProfileRoutes = on
+        log.notice("Profile routes for AnyConnect turned \(on ? "on" : "off", privacy: .public)")
     }
 
     // MARK: Runtime data

@@ -113,7 +113,10 @@ scripts/build-signed.sh --install
   others) in your default browser (passkeys and password managers work) or inside Wombat, or a
   keychain certificate. The sign-in shows right on the VPN's Overview, with no pop-up windows.
   Runs on [OpenConnect](https://www.infradead.org/openconnect/) with DTLS, in its own system extension.
-  Profiles export as `.anyconnect` files to share with colleagues. See
+  Profiles export as `.anyconnect` files to share with colleagues. As an extra feature, off until
+  you turn it on in Settings › General, a profile can list the networks that use the VPN
+  (`Routes`) and its split-DNS domains (`DNSDomains`) in place of the gateway's; other traffic
+  then leaves without the VPN, and the kill switch can't be on. See
   [docs/OPENCONNECT.md](docs/OPENCONNECT.md).
 - **Tailscale:** join a Tailscale tailnet, or one run by your own Headscale, and reach
   your devices by tailnet address and MagicDNS name. Sign-in opens in your browser, only on your

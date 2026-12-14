@@ -419,10 +419,16 @@ struct DebugLoggingBanner: View {
 struct RemovedConfigsBanner: View {
     @EnvironmentObject private var store: TunnelStore
     @State private var confirmingForget = false
-    @State private var failed: [String] = []
+    @State private var failed: [TunnelStore.RestoreFailure] = []
 
     private var names: String { ListFormatter.localizedString(byJoining: store.removedConfigs.map { "“\($0.name)”" }) }
     private var count: Int { store.removedConfigs.count }
+    /// Refused because Settings › General's switch for Routes and DNSDomains is off (issue #5):
+    /// said here, with each gateway, since these VPNs have no Log tab to read it in.
+    private var refusedByTheSwitch: String? {
+        OpenConnectProfile.restoreRefusal(failed.filter { $0.reason == OpenConnectProfile.profileRoutesOffMessage }.map { (name: $0.name, gateway: $0.gateway) })
+    }
+    private var failedOtherwise: [String] { failed.filter { $0.reason != OpenConnectProfile.profileRoutesOffMessage }.map(\.name) }
 
     var body: some View {
         HStack(spacing: 12) {
@@ -434,8 +440,12 @@ struct RemovedConfigsBanner: View {
                 Text(count == 1 ? "A VPN was removed outside Wombat" : "\(count) VPNs were removed outside Wombat").font(.headline)
                 Text("macOS removed \(names), for example when a Wombat extension was turned off in System Settings. Wombat still has \(count == 1 ? "its" : "their") settings and can add \(count == 1 ? "it" : "them") back.")
                     .font(.callout).foregroundStyle(.secondary)
-                if !failed.isEmpty {
-                    Text("Couldn't restore \(ListFormatter.localizedString(byJoining: failed)). The Log has the reason.")
+                if let refusedByTheSwitch {
+                    Text(refusedByTheSwitch)
+                        .font(.callout).foregroundStyle(.red)
+                }
+                if !failedOtherwise.isEmpty {
+                    Text("Couldn't restore \(ListFormatter.localizedString(byJoining: failedOtherwise)). The Log has the reason.")
                         .font(.callout).foregroundStyle(.red)
                 }
             }

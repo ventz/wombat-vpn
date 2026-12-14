@@ -1,7 +1,8 @@
 import Foundation
 
 /// The network settings an AnyConnect gateway pushes when the tunnel connects (CSTP headers,
-/// as libopenconnect reports them in `struct oc_ip_info`). All of it comes from the server.
+/// as libopenconnect reports them in `struct oc_ip_info`). All of it comes from the server,
+/// except what `applying(profile:)` replaces.
 public struct OpenConnectIPInfo: Equatable, Sendable {
     public var address: String?
     /// Dotted quad ("255.255.255.0").
@@ -20,6 +21,11 @@ public struct OpenConnectIPInfo: Equatable, Sendable {
     /// kept the first ones it found.
     public var routesTruncated = false
     public var splitDNSTruncated = false
+    /// The split includes and excludes are the profile's `Routes` (`applying(profile:)`), not the
+    /// gateway's: a family they list nothing for gets no routes of its own instead of all of it,
+    /// only host routes to the gateway's DNS servers (issue #5), and a family they route that the
+    /// gateway gave no address is blocked behind a placeholder.
+    public var routesFromProfile = false
 
     public init() {}
 }
@@ -46,9 +52,10 @@ public struct OpenConnectNetworkPlan: Equatable, Sendable {
     /// nil: the tunnel's DNS answers every query. Otherwise only these domains (split DNS).
     public var matchDomains: [String]?
     public var mtu: Int?
-    /// The gateway routes all IPv4 (or IPv6) but gave no address of the other family: that
-    /// family is routed into the tunnel too, so it can't leave outside it (CLAUDE.md, leak
-    /// protection), with a reserved placeholder address.
+    /// The gateway routes all IPv4 (or IPv6) but gave no address of the other family, or the
+    /// profile's `Routes` lists a family the gateway gave no address of: that family is routed
+    /// into the tunnel too, so it can't leave outside it (CLAUDE.md, leak protection), with a
+    /// reserved placeholder address. `blocksAllIPv6` says whether that is all of IPv6.
     public var blockedIPv6 = false
     public var blockedIPv4 = false
     /// Gateway settings left out at the caps, each with what it means, for the Log tab
@@ -163,14 +170,30 @@ public struct OpenConnectNetworkPlan: Equatable, Sendable {
             if route.address.contains(":") { excludes6.append(route) } else { excludes4.append(route) }
         }
 
-        // No split includes for a family: the gateway takes all of it (vpnc-script's rule).
+        // No split includes for a family: the gateway takes all of it (vpnc-script's rule). With the
+        // profile's Routes a family they list nothing for stays outside instead (issue #5).
         if plan.ipv4Address != nil {
-            plan.ipv4Included = includes4.isEmpty ? [Route(address: "0.0.0.0", mask: "0.0.0.0", prefixLength: 0)] : includes4
+            plan.ipv4Included = includes4.isEmpty && !info.routesFromProfile ? [Route(address: "0.0.0.0", mask: "0.0.0.0", prefixLength: 0)] : includes4
             plan.ipv4Excluded = excludes4
         }
         if plan.ipv6Address != nil {
-            plan.ipv6Included = includes6.isEmpty ? [Route(address: "::", mask: "0", prefixLength: 0)] : includes6
+            plan.ipv6Included = includes6.isEmpty && !info.routesFromProfile ? [Route(address: "::", mask: "0", prefixLength: 0)] : includes6
             plan.ipv6Excluded = excludes6
+        }
+        // The profile routes a family the gateway assigned no address: that traffic is blocked behind
+        // a placeholder, never left outside (as the WireGuard engine gives a family with routes but no
+        // address a placeholder).
+        if info.routesFromProfile {
+            if plan.ipv4Address == nil, !includes4.isEmpty {
+                plan.blockedIPv4 = true
+                plan.ipv4Address = Route(address: placeholderIPv4, mask: "255.255.255.255", prefixLength: 32)
+                plan.ipv4Included = includes4
+            }
+            if plan.ipv6Address == nil, !includes6.isEmpty {
+                plan.blockedIPv6 = true
+                plan.ipv6Address = Route(address: placeholderIPv6, mask: "128", prefixLength: 128)
+                plan.ipv6Included = includes6
+            }
         }
         // One family full and the other not (no address, or only partial routes): the other
         // goes into the tunnel too, as the WireGuard engine does (CLAUDE.md #10, S5B-M2).
@@ -299,6 +322,13 @@ public struct OpenConnectStatus: Codable, Equatable, Sendable {
     public var transport: String?
     public var cipher: String?
     public var connectedSince: Date?
+    /// The routes are the profile's `Routes`; the gateway's were ignored. nil: the gateway's (or an
+    /// extension from before issue #5).
+    public var routesFromProfile: Bool?
+    /// With the profile's Routes: the entries of `routes` that aren't the profile's but leak
+    /// protection's, a whole family make() takes in because the list covers most of the other
+    /// ("::/0" for `0.0.0.0/1`). nil: none.
+    public var leakProtectionRoutes: [String]?
 
     public init() {}
 }

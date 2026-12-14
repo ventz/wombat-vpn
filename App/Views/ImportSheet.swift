@@ -9,6 +9,7 @@ struct ImportSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var importing = false
     @State private var errors: [String] = []
+    @AppStorage(Preferences.Key.allowProfileRoutes) private var allowProfileRoutes = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -50,7 +51,7 @@ struct ImportSheet: View {
     }
 
     private var importable: [ImportCandidate] {
-        model.pendingImport.filter { $0.include && $0.readError == nil && $0.isValid }
+        model.pendingImport.filter { $0.include && $0.readError == nil && $0.isValid && $0.profileRoutesRefusal(allowed: allowProfileRoutes) == nil }
     }
 
     private func runImport() async {
@@ -80,15 +81,19 @@ struct ImportSheet: View {
 
 private struct CandidateRow: View {
     @Binding var candidate: ImportCandidate
+    @AppStorage(Preferences.Key.allowProfileRoutes) private var allowProfileRoutes = false
 
     var body: some View {
         let result = candidate.parse
         let config = result.configuration
+        // Routes or DNSDomains while Settings › General's switch for them is off (issue #5).
+        let routingRefusal = candidate.profileRoutesRefusal(allowed: allowProfileRoutes)
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Toggle("", isOn: $candidate.include)
+                // Shown unticked while refused: it isn't imported (ImportSheet.importable).
+                Toggle("", isOn: routingRefusal == nil ? $candidate.include : .constant(false))
                     .labelsHidden()
-                    .disabled(!candidate.isValid)
+                    .disabled(!candidate.isValid || routingRefusal != nil)
                     .accessibilityLabel("Import \(candidate.name)")
                 TextField("Name", text: $candidate.name)
                     .accessibilityLabel("Tunnel name for \(candidate.source)")
@@ -107,6 +112,9 @@ private struct CandidateRow: View {
                         if profile.clientCertificate != nil {
                             Text("Client certificate: \(candidate.certificateName ?? "not in your keychain") (sent to this gateway)")
                         }
+                        // Widest first, so a wide entry can't hide behind narrow ones (issue #5).
+                        if let routes = profile.routesList(limit: 8) { Text("Routes: \(routes) (the profile's, not the gateway's)") }
+                        if let domains = profile.dnsDomainsList(limit: 5) { Text("DNS domains: \(domains) (the profile's, not the gateway's)") }
                     }
                     .font(.callout.monospaced())
                     .foregroundStyle(.secondary)
@@ -122,7 +130,12 @@ private struct CandidateRow: View {
                             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                         }
                     }
-                    SuccessLabel("Valid profile. You sign in each time you connect.")
+                    ProfileFindingsList(findings: candidate.findings)
+                    if let routingRefusal {
+                        ErrorLabel(routingRefusal)
+                    } else {
+                        SuccessLabel("Valid profile. You sign in each time you connect.")
+                    }
                 } else {
                     ProfileDiagnostics(result: profileResult)
                 }
@@ -233,5 +246,30 @@ struct ProfileDiagnostics: View {
         .font(.callout)
         .textSelection(.enabled)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// The review of an AnyConnect profile's own Routes and DNSDomains (issue #5), for the import
+/// review and the editor: warnings first, then notes. Nothing without findings.
+struct ProfileFindingsList: View {
+    let findings: [Finding]
+
+    var body: some View {
+        if !findings.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(Array(findings.enumerated()), id: \.offset) { _, f in
+                    Label {
+                        Text(f.message)
+                    } icon: {
+                        Image(systemName: f.level == .info ? "info.circle" : "exclamationmark.triangle.fill")
+                            .foregroundStyle(f.level == .info ? Color.secondary : Color.orange)
+                    }
+                    .accessibilityLabel("\(f.level == .info ? "Note" : "Warning"): \(f.message)")
+                }
+            }
+            .font(.callout)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 }
