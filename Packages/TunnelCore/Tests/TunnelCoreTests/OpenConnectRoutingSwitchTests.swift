@@ -42,17 +42,17 @@ private func profile(routes: String? = nil, dnsDomains: String? = nil) throws ->
         #expect(p.profileRoutesRefusal(allowed: allowed) == (refused ? OpenConnectProfile.profileRoutesOffMessage : nil))
     }
 
-    /// The switch is separate from the kill switch rule: DNSDomains alone still allows the kill
-    /// switch, Routes still refuses it, whatever the switch says.
+    /// The switch is separate from the kill switch rule: either key refuses the kill switch,
+    /// whatever the switch says (round 16: DNSDomains too).
     @Test func switchLeavesTheKillSwitchRuleAlone() throws {
-        #expect(try profile(dnsDomains: "example.edu").killSwitchRefusal(killSwitch: true) == nil)
+        #expect(try profile(dnsDomains: "example.edu").killSwitchRefusal(killSwitch: true) == OpenConnectProfile.killSwitchRefusalMessage)
         #expect(try profile(routes: "192.0.2.0/24").killSwitchRefusal(killSwitch: true) == OpenConnectProfile.killSwitchRefusalMessage)
     }
 
     @Test func offMessageNamesBothKeysAndWhereTheSwitchIs() {
-        #expect(OpenConnectProfile.profileRoutesSetting == "Let AnyConnect profiles choose their own routes")
+        #expect(OpenConnectProfile.profileRoutesSetting == "Let AnyConnect profiles choose their own routes and DNS domains")
         #expect(OpenConnectProfile.profileRoutesOffMessage
-            == "The profile sets Routes or DNSDomains, which Wombat uses only with Settings › General › “Let AnyConnect profiles choose their own routes” turned on.")
+            == "The profile sets Routes or DNSDomains, which Wombat uses only with Settings › General › “Let AnyConnect profiles choose their own routes and DNS domains” turned on.")
     }
 
     /// The extension can't read the app's settings: it sees only what the app recorded when it saved
@@ -88,46 +88,14 @@ private func profile(routes: String? = nil, dnsDomains: String? = nil) throws ->
             .hasPrefix("The AnyConnect VPNs “VPN 1”, “VPN 2”, “VPN 3”, “VPN 4”, “VPN 5” and 3 more set ") == true)
     }
 
-    /// A VPN still connected on a session that started with the keys, whose saved profile no longer
-    /// has them (the reconnect after the edit was canceled): the extension keeps the profile from
-    /// its start, on every reconnect too, so the switch stays on until that VPN disconnects.
-    @Test func turningOffIsRefusedWhileAVPNIsConnectedWithThem() {
-        #expect(OpenConnectProfile.profileRoutesTurnOffRefusal(vpns: [], connected: ["Work"])
-            == "The AnyConnect VPN “Work” is still connected with the Routes or DNSDomains its profile had when it connected. Disconnect it first, then turn this off.")
-        #expect(OpenConnectProfile.profileRoutesTurnOffRefusal(vpns: [], connected: ["Work", "Lab"])
-            == "The AnyConnect VPNs “Work” and “Lab” are still connected with the Routes or DNSDomains their profiles had when they connected. Disconnect them first, then turn this off.")
-    }
-
-    /// A VPN that both still sets the keys and is connected with them is named once, with what to
-    /// do first; others that are only connected follow.
-    @Test func savedAndConnectedVPNsAreEachNamedOnce() throws {
-        #expect(OpenConnectProfile.profileRoutesTurnOffRefusal(vpns: ["Work"], connected: ["Work"])
-            == OpenConnectProfile.profileRoutesTurnOffRefusal(vpns: ["Work"]))
-        let saved = try #require(OpenConnectProfile.profileRoutesTurnOffRefusal(vpns: ["Work"]))
-        let connected = try #require(OpenConnectProfile.profileRoutesTurnOffRefusal(vpns: [], connected: ["Lab"]))
-        #expect(OpenConnectProfile.profileRoutesTurnOffRefusal(vpns: ["Work"], connected: ["Work", "Lab", "Lab"]) == saved + " " + connected)
-    }
-
     /// Before the app has listed its VPNs (or when listing them failed), it can't tell whether one
     /// uses the keys: turning off waits, whatever the lists say.
     @Test func turningOffWaitsUntilTheVPNsAreListed() {
         #expect(OpenConnectProfile.profileRoutesTurnOffRefusal(vpns: [], listed: false)
             == "Wombat hasn't loaded your VPNs yet, so it can't tell whether one of them uses this. Try again once they're listed.")
-        #expect(OpenConnectProfile.profileRoutesTurnOffRefusal(vpns: ["Work"], connected: ["Lab"], listed: false)
+        #expect(OpenConnectProfile.profileRoutesTurnOffRefusal(vpns: ["Work"], listed: false)
             == OpenConnectProfile.profileRoutesTurnOffRefusal(vpns: [], listed: false))
-        #expect(OpenConnectProfile.profileRoutesTurnOffRefusal(vpns: [], connected: [], listed: true) == nil)
-    }
-
-    /// A VPN marked when its session started with the keys counts until macOS reports it down: a
-    /// session that is connecting, reasserting or disconnecting still routes by its start's profile.
-    /// An unmarked one never counts.
-    @Test(arguments: [
-        (.connecting, true), (.connected, true), (.reasserting, true), (.disconnecting, true),
-        (.disconnected, false), (.other, false),
-    ] as [(DisconnectReasonRule.Status, Bool)])
-    func aMarkedSessionCountsUntilItIsDown(status: DisconnectReasonRule.Status, counts: Bool) {
-        #expect(OpenConnectProfile.sessionStillRoutes(marked: true, status: status) == counts)
-        #expect(!OpenConnectProfile.sessionStillRoutes(marked: false, status: status))
+        #expect(OpenConnectProfile.profileRoutesTurnOffRefusal(vpns: [], listed: true) == nil)
     }
 
     /// The restore banner's line for VPNs removed outside Wombat that the switch refused: nobody
@@ -136,9 +104,9 @@ private func profile(routes: String? = nil, dnsDomains: String? = nil) throws ->
     @Test func restoreRefusalNamesEachGateway() {
         #expect(OpenConnectProfile.restoreRefusal([]) == nil)
         #expect(OpenConnectProfile.restoreRefusal([(name: "Work", gateway: "vpn.example.edu")])
-            == "Couldn't restore “Work” (gateway vpn.example.edu): its profile sets Routes or DNSDomains, which Wombat uses only with Settings › General › “Let AnyConnect profiles choose their own routes” turned on. Turn that on only if you set up this VPN yourself and know its gateway.")
+            == "Couldn't restore “Work” (gateway vpn.example.edu): its profile sets Routes or DNSDomains, and a restore can't show a profile's Routes and DNSDomains for review. If you set up this VPN yourself, import its profile file again: the import shows them first.")
         #expect(OpenConnectProfile.restoreRefusal([(name: "Work", gateway: "vpn.example.edu"), (name: "Lab", gateway: "lab.example.edu:8443")])
-            == "Couldn't restore “Work” (gateway vpn.example.edu) and “Lab” (gateway lab.example.edu:8443): their profiles set Routes or DNSDomains, which Wombat uses only with Settings › General › “Let AnyConnect profiles choose their own routes” turned on. Turn that on only if you set up these VPNs yourself and know their gateways.")
+            == "Couldn't restore “Work” (gateway vpn.example.edu) and “Lab” (gateway lab.example.edu:8443): their profiles set Routes or DNSDomains, and a restore can't show a profile's Routes and DNSDomains for review. If you set up these VPNs yourself, import their profile files again: the import shows them first.")
         // A profile that couldn't be read for its gateway is named alone; a long list is cut.
         #expect(OpenConnectProfile.restoreRefusal([(name: "Work", gateway: nil)])?.hasPrefix("Couldn't restore “Work”: its profile sets ") == true)
         let many = (1...7).map { (name: "VPN \($0)", gateway: Optional("vpn\($0).example.edu")) }

@@ -239,6 +239,8 @@ struct OverviewTab: View {
                         if tunnel.status == .connected { TrafficCard(stats: tunnel.stats) }
                         AnyConnectCards(profile: profile, certificateName: tunnel.clientCertificateName,
                                         status: tunnel.status == .connected ? tunnel.stats?.openConnect : nil)
+                        // The profile's own routing, connected or not (round 16, quality M2).
+                        FindingsCard(findings: ConfigReview.review(profile: profile))
                         // The sign-in, under the gateway it signs in to (user, 2026-10-16: not a
                         // pop-up window, on the main screen).
                         if signIn.activeTunnelID == tunnel.id {
@@ -460,6 +462,13 @@ struct AnyConnectCards: View {
                     : "Client certificate \(certificateName.flatMap { $0.isEmpty ? nil : $0 } ?? "(missing from the keychain)"), plus whatever the gateway asks")
             InfoRow(label: "Server certificate", value: profile.serverCertificate.map { "Pinned, SHA-256 \($0.prefix(16))…" } ?? "Trusted by macOS")
             InfoRow(label: "Protocol", value: "Cisco AnyConnect (OpenConnect\(profile.dtls ? ", DTLS allowed" : ", TLS only"))")
+            // Shown whether or not it is connected: the profile's own routing (issue #5).
+            if let routes = profile.routesList(limit: 12) {
+                InfoRow(label: "Routes (profile)", value: routes, monospaced: true, copyable: true)
+            }
+            if let domains = profile.dnsDomainsList(limit: 12) {
+                InfoRow(label: "DNS domains (profile)", value: domains, monospaced: true)
+            }
         }
         if let status {
             Card(title: "Connection", systemImage: "network") {

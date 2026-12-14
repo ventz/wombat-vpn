@@ -30,8 +30,16 @@ extension OpenConnectFile {
             guard range.family == .v6 || isPlainDecimal(entry) else {
                 return .failure(Problem(message: "Routes entry \"\(quoted(entry))\" has a leading zero or a non-decimal number: write it in plain decimal, such as 192.0.2.0/24"))
             }
+            // "/064" reads as 64, and an IPv4-mapped entry ("::ffff:10.0.0.0/104") reads like IPv4
+            // but carries none of it: both are refused, not rewritten (round 16, Fable L3).
+            guard range.family == .v4 || (!entry.contains(".") && !hasZeroPaddedPrefix(entry)) else {
+                return .failure(Problem(message: "Routes entry \"\(quoted(entry))\" isn't in the usual IPv6 form: write it such as 2001:db8::/32, without a leading zero in the prefix length, and IPv4 networks as IPv4"))
+            }
             guard range.network == range else {
                 return .failure(Problem(message: "Routes entry \"\(quoted(entry))\" has host bits set: the network is \(range.network)"))
+            }
+            if let kind = reservedKind(range) {
+                return .failure(Problem(message: "Routes entry \(range) is \(kind), which can't go through a VPN"))
             }
             guard seen.insert(range).inserted else { return .failure(Problem(message: "Routes lists \(range) twice")) }
             routes.append(range)
@@ -51,13 +59,39 @@ extension OpenConnectFile {
         var domains: [String] = []
         var seen: Set<String> = []
         for entry in entries {
-            guard let domain = OpenConnectNetworkPlan.validDomain(entry), !domain.contains("..") else {
-                return .failure(Problem(message: "DNSDomains entry \"\(quoted(entry))\" is not a domain name such as example.edu"))
+            // validDomain() trims dots at either end; here they are refused, not dropped (round 16).
+            guard let domain = OpenConnectNetworkPlan.validDomain(entry), !domain.contains(".."), domain == entry.lowercased() else {
+                return .failure(Problem(message: "DNSDomains entry \"\(quoted(entry))\" is not a domain name such as example.edu (no dot at the start or end)"))
             }
             guard seen.insert(domain).inserted else { return .failure(Problem(message: "DNSDomains lists \(domain) twice")) }
             domains.append(domain)
         }
         return .success(domains)
+    }
+
+    /// Address space no VPN route should name, or nil: an entry inside one of these is refused
+    /// (round 16). A wider entry that merely contains one (0.0.0.0/1 holds 127.0.0.0/8) is fine.
+    static func reservedKind(_ range: IPAddressRange) -> String? {
+        let reserved: [(String, String)] = [
+            ("0.0.0.0/8", "the \"this network\" range"), ("127.0.0.0/8", "loopback"), ("224.0.0.0/4", "multicast"),
+            ("240.0.0.0/4", "reserved address space"), ("224.0.0.0/3", "multicast and reserved address space"), ("\(OpenConnectNetworkPlan.placeholderIPv4)/32", "the address Wombat uses as a placeholder"),
+            ("::/128", "the unspecified address"), ("::1/128", "loopback"), ("::/127", "the unspecified and loopback addresses"),
+            ("::/96", "IPv4-compatible IPv6, which is deprecated"), ("ff00::/8", "multicast"),
+            ("::ffff:0:0/96", "IPv4-mapped IPv6"), ("\(OpenConnectNetworkPlan.placeholderIPv6)/128", "the address Wombat uses as a placeholder"),
+        ]
+        return reserved.first { IPAddressRange($0.0)?.contains(range) == true }?.1
+    }
+
+    /// Link-local space (169.254.0.0/16, fe80::/10): allowed, but the review warns.
+    static func isLinkLocal(_ range: IPAddressRange) -> Bool {
+        ["169.254.0.0/16", "fe80::/10"].contains { IPAddressRange($0)?.contains(range) == true }
+    }
+
+    /// "2001:db8::/032": a prefix length with a leading zero.
+    private static func hasZeroPaddedPrefix(_ entry: String) -> Bool {
+        guard let slash = entry.lastIndex(of: "/") else { return false }
+        let length = entry[entry.index(after: slash)...]
+        return length.count > 1 && length.first == "0"
     }
 
     /// "a, b,,c," → ["a", "b", "c"], as WgQuick reads its lists.
@@ -102,6 +136,7 @@ extension OpenConnectIPInfo {
         if let domains = profile.dnsDomains {
             info.splitDNS = domains
             info.splitDNSTruncated = false
+            info.dnsDomainsFromProfile = true
         }
         return info
     }
@@ -112,7 +147,12 @@ extension OpenConnectNetworkPlan {
     /// with the profile's routing in place of its lists. Without Routes or DNSDomains, exactly
     /// make(info).
     public static func make(_ info: OpenConnectIPInfo, profile: OpenConnectProfile) throws -> OpenConnectNetworkPlan {
-        try make(info.applying(profile: profile))
+        let plan = try make(info.applying(profile: profile))
+        // The profile says these names use the VPN's DNS. Without a DNS server the tunnel carries
+        // they would quietly go to the local network's resolver instead: refused, on connect and
+        // on every reconnect (16c M4).
+        if profile.dnsDomains != nil, plan.dnsServers.isEmpty { throw Failure(description: OpenConnectProfile.dnsDomainsWithoutServersMessage) }
+        return plan
     }
 
     /// All of IPv6 is routed into the tunnel behind the placeholder, so none of it leaves
@@ -135,14 +175,12 @@ extension OpenConnectNetworkPlan {
             }
         }
         if let domains = profile.dnsDomains {
-            if dnsServers.isEmpty {
-                lines.append("The profile's DNSDomains has no effect: the gateway sent no DNS servers the tunnel carries")
-            } else if let match = matchDomains {
+            // No DNS server: make(_:profile:) refuses that plan.
+            if matchDomains != nil {
                 lines.append("Split DNS from the profile (\(plural(domains.count, "domain")))")
-                // A search domain outside them completes a short name into a lookup outside the VPN.
-                let outside = searchDomains.filter { search in !match.contains { search == $0 || search.hasSuffix("." + $0) } }.count
-                if outside > 0 {
-                    lines.append("\(plural(outside, "search domain")) from the gateway \(outside == 1 ? "is" : "are") outside DNSDomains: short names completed with \(outside == 1 ? "it" : "them") are looked up outside the VPN")
+                // Search domains outside them were left out by make() (16b, Astra M4).
+                if searchDomainsLeftOut > 0 {
+                    lines.append("\(plural(searchDomainsLeftOut, "search domain")) from the gateway \(searchDomainsLeftOut == 1 ? "is" : "are") outside DNSDomains and left out, so short names aren't completed with \(searchDomainsLeftOut == 1 ? "it" : "them") into lookups outside the VPN")
                 }
             } else {
                 lines.append(OpenConnectProfile.dnsDomainsFullTunnelNote)
@@ -165,10 +203,14 @@ extension OpenConnectStatus {
         let carried = ((plan.blockedIPv4 ? [] : plan.ipv4Included) + (plan.blockedIPv6 ? [] : plan.ipv6Included))
             .filter { route in route.range.map { !dnsHosts.contains($0) } ?? true }
         func text(_ route: OpenConnectNetworkPlan.Route) -> String { "\(route.address)/\(route.prefixLength)" }
-        routes = carried.prefix(64).map(text)
         // Not listed and not a DNS server's: a whole family make() took in for leak protection.
         let own = Set(listed)
         let added = carried.filter { route in route.range.map { !own.contains($0) } ?? false }.map(text)
+        // The listed networks the tunnel carries, also those a leak-protection route covers
+        // (2000::/3 inside ::/0), so the profile's own never reads "none" (round 16, Fable L7).
+        let carriedRanges = carried.compactMap(\.range)
+        let ownCarried = listed.filter { net in carriedRanges.contains { $0.contains(net) } }.map(\.description)
+        routes = Array((ownCarried + added).prefix(64))
         leakProtectionRoutes = added.isEmpty ? nil : added
         routesFromProfile = true
     }
@@ -195,6 +237,9 @@ extension OpenConnectStatus {
 }
 
 extension OpenConnectProfile {
+    /// make(_:profile:)'s refusal when DNSDomains is set and the gateway sent no DNS server the tunnel carries.
+    public static let dnsDomainsWithoutServersMessage = "The profile sets DNSDomains, but the gateway sent no DNS server the VPN carries, so those names would be looked up outside the VPN. Remove DNSDomains, or ask the gateway's administrator about its DNS servers."
+
     /// The review and the Log tab say this the same way.
     static let dnsDomainsFullTunnelNote = "DNSDomains has no effect on a full tunnel: the VPN's DNS servers answer every lookup"
 
@@ -237,7 +282,7 @@ extension OpenConnectProfile {
             }
         }
         if let domains = dnsDomainsList(limit: 2) {
-            let dns = "⚠︎ On a split tunnel only lookups for \(domains) use the VPN's DNS servers; other names are looked up outside the VPN. \(accept)"
+            let dns = "⚠︎ On a split tunnel only lookups for \(domains) use the VPN's DNS servers; other names are looked up outside the VPN\(routes == nil ? ", and the kill switch can't be on" : ""). \(accept)"
             if first == nil { first = dns } else { items.append(dns) }
         }
         guard let first else { return [] }
@@ -276,7 +321,11 @@ extension OpenConnectProfile {
     public var setsRoutingKeys: Bool { routes != nil || dnsDomains != nil }
 
     /// The switch's name in Settings › General.
-    public static let profileRoutesSetting = "Let AnyConnect profiles choose their own routes"
+    public static let profileRoutesSetting = "Let AnyConnect profiles choose their own routes and DNS domains"
+
+    /// The confirmation before the switch goes on (round 16): what it trades away. Cancel is the
+    /// default button.
+    public static let profileRoutesTurnOnWarning = "An AnyConnect profile that sets Routes or DNSDomains then decides which traffic and which DNS lookups go through its VPN, in place of the gateway. Traffic and lookups outside them leave without the VPN, and such a VPN can't use the kill switch. Wombat still shows a profile's routes and domains for review before it imports one. Turn this on only for profiles you write or trust."
 
     /// The one refusal while the switch is off, for every way in: importing in the app or with
     /// `wombat import`, saving an edit, duplicating, restoring, connecting.
@@ -295,45 +344,32 @@ extension OpenConnectProfile {
     /// failed one): it can't tell whether one uses it.
     static let profileRoutesNotListedMessage = "Wombat hasn't loaded your VPNs yet, so it can't tell whether one of them uses this. Try again once they're listed."
 
-    /// Why the switch can't be turned off, or nil. `vpns`: AnyConnect VPNs (their names) that set
-    /// Routes or DNSDomains in their saved profiles, or are being saved with them, and could then
-    /// neither connect nor be saved. `connected`: ones connected on a session that started with
-    /// either key, which the extension keeps applying, on every reconnect too, until it ends.
+    /// Why the switch can't be turned off, or nil. `vpns`: AnyConnect VPNs (their names) whose
+    /// saved profiles set Routes or DNSDomains, and could then neither connect nor be saved.
     /// `listed`: the app has loaded its VPNs; until then it can't tell. Each name once.
-    public static func profileRoutesTurnOffRefusal(vpns names: [String], connected: [String] = [], listed: Bool = true) -> String? {
+    public static func profileRoutesTurnOffRefusal(vpns names: [String], listed: Bool = true) -> String? {
         guard listed else { return profileRoutesNotListedMessage }
         let saved = uniqued(names)
-        let running = uniqued(connected).filter { !saved.contains($0) }
-        var sentences: [String] = []
-        if !saved.isEmpty {
-            sentences.append(saved.count == 1
-                ? "The AnyConnect VPN \(namedList(saved)) sets Routes or DNSDomains in its profile. Remove them from the profile first (Config File, Edit…, then Advanced), then turn this off."
-                : "The AnyConnect VPNs \(namedList(saved)) set Routes or DNSDomains in their profiles. Remove them from the profiles first (Config File, Edit…, then Advanced), then turn this off.")
-        }
-        if !running.isEmpty {
-            sentences.append(running.count == 1
-                ? "The AnyConnect VPN \(namedList(running)) is still connected with the Routes or DNSDomains its profile had when it connected. Disconnect it first, then turn this off."
-                : "The AnyConnect VPNs \(namedList(running)) are still connected with the Routes or DNSDomains their profiles had when they connected. Disconnect them first, then turn this off.")
-        }
-        return sentences.isEmpty ? nil : sentences.joined(separator: " ")
+        guard !saved.isEmpty else { return nil }
+        return saved.count == 1
+            ? "The AnyConnect VPN \(namedList(saved)) sets Routes or DNSDomains in its profile. Remove them from the profile first (Config File, Edit…, then Advanced), then turn this off."
+            : "The AnyConnect VPNs \(namedList(saved)) set Routes or DNSDomains in their profiles. Remove them from the profiles first (Config File, Edit…, then Advanced), then turn this off."
     }
 
-    /// Whether a VPN still runs on a session the app started with Routes or DNSDomains: `marked`
-    /// at that start, and its live status (as `DisconnectReasonRule` mirrors it) not down yet. A
-    /// session that is connecting, reasserting or disconnecting still routes by them.
-    public static func sessionStillRoutes(marked: Bool, status: DisconnectReasonRule.Status) -> Bool {
-        marked && [.connecting, .connected, .reasserting, .disconnecting].contains(status)
-    }
+    /// Restore adds a VPN back with no review, so it never restores a profile with Routes or
+    /// DNSDomains, switch on or off (round 16, security L1): a keychain item anyone running as the
+    /// user can plant would otherwise add routes nobody saw.
+    public static let restoreRoutingMessage = "a restore can't show a profile's Routes and DNSDomains for review"
 
-    /// The restore banner's line for VPNs removed outside Wombat that the switch refused, or nil.
-    /// A restore asks for no approval, so nothing showed these profiles in Wombat: it names each
-    /// gateway it could read and doesn't present the switch as the fix.
+    /// The restore banner's line for VPNs removed outside Wombat whose profiles set Routes or
+    /// DNSDomains, or nil. It names each gateway it could read; importing the profile file again
+    /// shows them for review first.
     public static func restoreRefusal(_ refused: [(name: String, gateway: String?)]) -> String? {
         guard !refused.isEmpty else { return nil }
         let vpns = joinedList(refused.map { "“\($0.name)”" + ($0.gateway.map { " (gateway \($0))" } ?? "") })
         return refused.count == 1
-            ? "Couldn't restore \(vpns): its profile sets Routes or DNSDomains, which Wombat uses only with Settings › General › “\(profileRoutesSetting)” turned on. Turn that on only if you set up this VPN yourself and know its gateway."
-            : "Couldn't restore \(vpns): their profiles set Routes or DNSDomains, which Wombat uses only with Settings › General › “\(profileRoutesSetting)” turned on. Turn that on only if you set up these VPNs yourself and know their gateways."
+            ? "Couldn't restore \(vpns): its profile sets Routes or DNSDomains, and \(restoreRoutingMessage). If you set up this VPN yourself, import its profile file again: the import shows them first."
+            : "Couldn't restore \(vpns): their profiles set Routes or DNSDomains, and \(restoreRoutingMessage). If you set up these VPNs yourself, import their profile files again: the import shows them first."
     }
 
     private static func uniqued(_ names: [String]) -> [String] {
@@ -381,7 +417,9 @@ extension ConfigReview {
             add(.warning, "profile-routes", coverage.isFullTunnel
                 ? "Routes replaces the gateway's routes, including the networks the gateway keeps outside the VPN"
                 : "Routes replaces the gateway's routes: only the listed networks go through the VPN, and other traffic leaves without it")
-            add(.warning, "kill-switch-unavailable", OpenConnectProfile.killSwitchConflict)
+            for route in routes where OpenConnectFile.isLinkLocal(route) {
+                add(.warning, "link-local-route", "Routes entry \(route) is link-local: those addresses exist only on each local network, so sending them through the VPN breaks local services such as self-assigned addresses")
+            }
             for route in routes where route.prefixLength < (route.family == .v4 ? widePrefixIPv4 : widePrefixIPv6) {
                 add(.warning, "wide-route", "Routes entry \(route) is very wide (/\(route.prefixLength)): check that this much traffic should go through the VPN")
             }
@@ -390,19 +428,34 @@ extension ConfigReview {
                 let other = coverage.routesMostIPv4 ? "IPv6" : "IPv4"
                 let forced = coverage.routesMostIPv4 == coverage.routesMostIPv6 ? ""
                     : "; while connected, \(other) goes into the VPN too, or is blocked if the gateway assigns no \(other) address"
-                add(.warning, "full-tunnel-routes",
+                add(.risk, "full-tunnel-routes",
                     "Routes covers \(coverage.fullTunnelShare): a full tunnel\(forced). Remove Routes and turn the kill switch on instead: it sends all traffic through the VPN too, and also blocks it while the VPN is down")
-            } else if Set(routes.map(\.family)).count == 1 {
+            }
+            if !coverage.isFullTunnel, Set(routes.map(\.family)).count == 1 {
                 let missing = routes[0].family == .v4 ? "IPv6" : "IPv4"
                 add(.warning, "family-outside",
                     "Routes lists no \(missing) network: all \(missing) traffic stays outside the VPN, including to internal hosts that also have \(missing) addresses")
             }
+            do {
+                // Without the kill switch nothing stops a local network from routing the listed
+                // networks around the tunnel (round 16, Fable L4), full-tunnel lists too: a list
+                // like 0.0.0.0/1 still leaves half of IPv4 to the local network (16c M3).
+                add(.warning, "routes-local-override",
+                    "The listed networks aren't protected from a local network that announces narrower routes for them (TunnelVision, CVE-2024-3661): only the kill switch would be, and it can't be on with Routes")
+            }
+        }
+        if profile.setsRoutingKeys {
+            add(.warning, "kill-switch-unavailable", OpenConnectProfile.killSwitchConflict)
         }
         if let domains = profile.dnsDomains {
             add(.warning, "profile-dns-domains",
                 "DNSDomains replaces the gateway's split DNS: on a split tunnel only lookups for the listed domains go to the VPN's DNS servers, and other names are looked up outside the VPN, even where the gateway sent no split DNS")
-            for domain in domains where !domain.contains(".") {
-                add(.warning, "wide-dns-domain", "DNSDomains entry \(domain) is a top-level domain: every lookup under .\(domain) goes to the VPN's DNS servers")
+            for domain in domains {
+                if !domain.contains(".") {
+                    add(.warning, "wide-dns-domain", "DNSDomains entry \(domain) is a top-level domain: every lookup under .\(domain) goes to the VPN's DNS servers")
+                } else if OpenConnectProfile.looksLikeSharedSuffix(domain) {
+                    add(.warning, "wide-dns-domain", "DNSDomains entry \(domain) looks like a shared or special-use suffix: lookups for every name under it go to the VPN's DNS servers")
+                }
             }
             if coverage?.isFullTunnel == true {
                 add(.info, "dns-domains-ignored", OpenConnectProfile.dnsDomainsFullTunnelNote)
@@ -420,6 +473,23 @@ extension ConfigReview {
         }
         let order: [Finding.Level: Int] = [.risk: 0, .warning: 1, .info: 2]
         return out.enumerated().sorted { (order[$0.element.level]!, $0.offset) < (order[$1.element.level]!, $1.offset) }.map(\.element)
+    }
+}
+
+extension OpenConnectProfile {
+    /// A two-label suffix many unrelated names share ("co.uk", "github.io"), or a special-use
+    /// zone ("in-addr.arpa", "home.arpa", "local"). A small built-in list, not the Public Suffix
+    /// List: a warning, never a refusal, so a gap only means no warning.
+    static func looksLikeSharedSuffix(_ domain: String) -> Bool {
+        let special: Set<String> = ["arpa", "in-addr.arpa", "ip6.arpa", "home.arpa", "local", "localhost", "internal",
+                                    "github.io", "gitlab.io", "pages.dev", "workers.dev", "vercel.app", "netlify.app",
+                                    "herokuapp.com", "azurewebsites.net", "cloudfront.net", "amazonaws.com", "appspot.com",
+                                    "blogspot.com", "s3.amazonaws.com", "web.app", "firebaseapp.com"]
+        if special.contains(domain) { return true }
+        let labels = domain.split(separator: ".")
+        // "co.uk", "com.au", "ac.jp": a generic second level under a two-letter country code.
+        let generic: Set<Substring> = ["co", "com", "net", "org", "gov", "edu", "ac", "or", "ne", "go", "gob", "nic", "mil"]
+        return labels.count == 2 && labels[1].count == 2 && generic.contains(labels[0])
     }
 }
 

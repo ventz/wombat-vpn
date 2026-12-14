@@ -61,13 +61,15 @@ public struct OpenConnectProfile: Equatable, Sendable {
         self.dnsDomains = dnsDomains
     }
 
-    /// The kill switch sends all traffic into the tunnel, which would undo `routes`: the two can't
-    /// both be on (issue #5).
-    public var refusesKillSwitch: Bool { routes != nil }
+    /// The kill switch sends all traffic and every lookup into the tunnel: `routes` would undo
+    /// that, and `dnsDomains` can send other lookups to the local network's resolver (with "Allow
+    /// local network"). The kill switch can't be on with either (issue #5; round 16, Fable M1).
+    public var refusesKillSwitch: Bool { routes != nil || dnsDomains != nil }
     /// Why, alone: for where the kill switch is already off (the import review, `wombat check`).
-    public static let killSwitchConflict = "The kill switch can't be on while the profile sets Routes: the kill switch sends all traffic into the tunnel, which would undo the profile's routes."
+    /// The one wording of this conflict; every view and message uses it (round 16, quality M3).
+    public static let killSwitchConflict = "The kill switch can't be on while the profile sets Routes or DNSDomains: the kill switch sends all traffic and every DNS lookup through the VPN, and those keys would let some leave without it."
     /// Why, and what to do: for whoever has the kill switch on, or asks for it.
-    public static let killSwitchRefusalMessage = killSwitchConflict + " Turn the kill switch off to use Routes, or remove Routes to use the kill switch."
+    public static let killSwitchRefusalMessage = killSwitchConflict + " Turn the kill switch off to use them, or remove Routes and DNSDomains to use the kill switch."
     /// Why this profile can't have the kill switch in `killSwitch`'s state, or nil (issue #5). The
     /// one rule every path applies (the app's setter, the CLI, an edit, connect, the extension);
     /// turning the kill switch off is never refused.

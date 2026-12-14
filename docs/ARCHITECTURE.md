@@ -210,32 +210,30 @@ AnyConnect VPNs are a second engine with the same rules, in a separate process
   groups only (224.0.0.251/32, ff02::fb/128), never all of 224.0.0.0/4. It is stored as
   `ld` in providerConfiguration, and each extension checks the kill switch and local network
   again before it applies it.
-- **A profile's `Routes` and the kill switch** can't both be on: the kill switch would undo the
-  routes, and protecting only the listed networks would make it mean less than its name. The app
-  (Connection tab, editor, every save and connect, and the CLI's requests) and the extension each
-  refuse the combination, with the same message. While an edit that sets `Routes` is being saved,
-  turning the kill switch on is refused with a shorter message, and the save checks once more just
-  before it writes the configuration.
+- **A profile's `Routes` or `DNSDomains` and the kill switch** can't both be on
+  (`OpenConnectProfile.refusesKillSwitch`): the kill switch sends everything, lookups included,
+  through the tunnel, and either key would let some leave without it. The app (Connection tab,
+  editor, every save and connect, and the CLI's requests) and the extension each refuse the
+  combination, with the same message (`killSwitchConflict`). `TunnelStore.update` and
+  `setProtection` take a per-VPN gate (`openConnectChanges`) before their first await, so an
+  edit and a kill-switch change to one AnyConnect VPN never interleave; the edit also checks once
+  more just before it writes the configuration. A profile's `DNSDomains` are match-only
+  (`matchDomainsNoSearch`).
 - **A profile's `Routes` and `DNSDomains` are an extra feature, off by default** (Settings ›
   General, `allowProfileRoutes` in the app's own defaults; no CLI command changes it). Off, the
   app refuses a profile that sets either key on every way in, with one message
   (`OpenConnectProfile.profileRoutesRefusal(allowed:)`): its import and the CLI's import request
   (before the approval prompt), editor saves (`TunnelStore.update`), duplicate and restore (both
   go through `addOpenConnect`), and connects from the app or the CLI. Turning the switch off is
-  refused while a VPN's saved profile sets either key, or a save of one is in progress: each such
-  save marks itself in the same main-actor step as it checks the switch, before its first await,
-  and `setAllowProfileRoutes` checks the saved profiles and those marks in one step too. It also
-  refuses while a VPN runs on a session the app started with either key, since the extension
-  applies its start's profile on every reconnect until the session ends
-  (`profileRoutingSessions`: set or cleared right after each start the app makes, kept by a start
-  without the keys while the earlier session is still up, never cleared on a disconnect notice,
-  which can arrive after the next start; a mark counts only while that VPN's
-  live status isn't disconnected or invalid; kept across app restarts, pruned with VPNs that are
-  gone), and while the VPNs aren't listed (before the first load, or after a failed one). The
+  refused while a VPN's saved profile sets either key, and while the VPNs aren't listed (before
+  the first load, or after a failed one). Nothing else is tracked: a save racing the turn-off, or
+  a session already running with the keys (the extension applies its start's profile on every
+  reconnect until the session ends), gets no further than the app's next check, since connects
+  and saves check the switch. The
   setting is a plain default, so a process running as the user could change it without these
-  checks; turned off that way, the app only refuses more. When a restore of VPNs removed outside
-  Wombat is refused by the switch, the banner names each gateway and asks to turn the switch on
-  only for VPNs the user set up. When the app saves an AnyConnect VPN whose profile sets either
+  checks; turned off that way, the app only refuses more, and turning it on asks first in the app
+  (Cancel is the default). Restore never adds a profile with either key, switch on or off, since
+  it shows nothing for review; the banner names each gateway and points to importing the file again. When the app saves an AnyConnect VPN whose profile sets either
   key it writes `pr` = true into providerConfiguration, and it removes `pr` when it saves one
   without them. The extension refuses to start a profile with either key unless `pr` is true,
   next to its kill switch check, so a start macOS makes on its own (no start options) is covered

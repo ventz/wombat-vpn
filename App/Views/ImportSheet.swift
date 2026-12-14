@@ -95,6 +95,7 @@ private struct CandidateRow: View {
                     .labelsHidden()
                     .disabled(!candidate.isValid || routingRefusal != nil)
                     .accessibilityLabel("Import \(candidate.name)")
+                    .accessibilityHint(routingRefusal ?? "")  // why it's dimmed (round 16, a11y L2)
                 TextField("Name", text: $candidate.name)
                     .accessibilityLabel("Tunnel name for \(candidate.source)")
                     .textFieldStyle(.roundedBorder)
@@ -113,8 +114,9 @@ private struct CandidateRow: View {
                             Text("Client certificate: \(candidate.certificateName ?? "not in your keychain") (sent to this gateway)")
                         }
                         // Widest first, so a wide entry can't hide behind narrow ones (issue #5).
-                        if let routes = profile.routesList(limit: 8) { Text("Routes: \(routes) (the profile's, not the gateway's)") }
-                        if let domains = profile.dnsDomainsList(limit: 5) { Text("DNS domains: \(domains) (the profile's, not the gateway's)") }
+                        // Up to 64 of each before the approval (16c M5); the rest is counted.
+                        if let routes = profile.routesList(limit: 64) { Text("Routes: \(routes) (the profile's, not the gateway's)") }
+                        if let domains = profile.dnsDomainsList(limit: 64) { Text("DNS domains: \(domains) (the profile's, not the gateway's)") }
                     }
                     .font(.callout.monospaced())
                     .foregroundStyle(.secondary)
