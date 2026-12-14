@@ -50,7 +50,7 @@ private func routeTexts(_ routes: [OpenConnectNetworkPlan.Route]) -> [String] { 
     let pin = String(repeating: "cd", count: 32)
 
     @Test func parsesRoutesAndDNSDomains() throws {
-        let result = OpenConnectFile.parse(routedServer + "Routes = 192.0.2.0/24,, 198.51.100.7 ,2001:DB8::/32,  # office\nDNSDomains = .Example.EDU., example.com\n")
+        let result = OpenConnectFile.parse(routedServer + "Routes = 192.0.2.0/24,, 198.51.100.7 ,2001:DB8::/32,  # office\nDNSDomains = Example.EDU, example.com\n")
         #expect(result.diagnostics.isEmpty, "\(result.diagnostics)")
         let p = try #require(result.profile)
         #expect(p.routes?.map(\.description) == ["192.0.2.0/24", "198.51.100.7/32", "2001:db8::/32"])
@@ -159,7 +159,30 @@ private func routeTexts(_ routes: [OpenConnectNetworkPlan.Route]) -> [String] { 
     @Test func plainDecimalIPv4AndUsualIPv6AreAccepted() throws {
         let p = try routedProfile(routes: "0.0.0.0/0, 10.0.0.0/8, 100.64.0.0/10, 192.0.2.10, 2001:0DB8:0000::/32, ::/0")
         #expect(p.routes?.map(\.description) == ["0.0.0.0/0", "10.0.0.0/8", "100.64.0.0/10", "192.0.2.10/32", "2001:db8::/32", "::/0"])
-        #expect(try routedProfile(dnsDomains: ".example.edu, example.com.").dnsDomains == ["example.edu", "example.com"])
+        #expect(try routedProfile(dnsDomains: "Example.edu, example.com").dnsDomains == ["example.edu", "example.com"])
+    }
+
+    /// Round 16: what reads differently from what it carries, or names space no VPN route should,
+    /// is refused, never rewritten.
+    @Test(arguments: [
+        "::ffff:10.0.0.0/104", "::ffff:a00:0/104", "2001:db8::/032", "127.0.0.0/8", "127.0.0.1", "224.0.0.0/4",
+        "239.1.2.3", "240.0.0.0/4", "255.255.255.255", "0.0.0.0/8", "192.0.0.8", "::1", "::/128", "ff02::fb",
+        "fd77:6f6d:6261:7400::1", "224.0.0.0/3", "::/127", "::/96", "::a00:0/104",
+    ])
+    func misleadingOrReservedRoutesAreRefused(entry: String) {
+        let result = OpenConnectFile.parse(routedServer + "Routes = \(entry)\n")
+        #expect(result.profile == nil)
+        #expect(result.diagnostics.count == 1)
+    }
+
+    /// Wider entries that only contain reserved space stay fine.
+    @Test func entriesContainingReservedSpaceAreAccepted() throws {
+        #expect(try routedProfile(routes: "0.0.0.0/1, 192.0.0.0/24, fd77:6f6d:6261:7400::/64, 64:ff9b::/96").routes?.count == 4)
+    }
+
+    @Test(arguments: [".example.edu", "example.edu.", "..example.edu", "corp..example.edu"])
+    func domainsWithStrayDotsAreRefused(entry: String) {
+        #expect(OpenConnectFile.parse(routedServer + "DNSDomains = \(entry)\n").profile == nil)
     }
 
     @Test func capsRouteAndDomainCounts() throws {
@@ -407,9 +430,10 @@ private func routeTexts(_ routes: [OpenConnectNetworkPlan.Route]) -> [String] { 
         #expect(routeTexts(plan.ipv4Included) == ["198.51.100.53/32"])
         #expect(plan.matchDomains == ["example.edu"])
         #expect(!plan.isFullTunnelIPv4 && !plan.isFullTunnelIPv6)
-        let v6only = try routedPlan(gateway(ipv4: false, ipv6: true, dns: ["198.51.100.53"]), p)
-        #expect(v6only.dnsServers.isEmpty)
-        #expect(v6only.notes(for: p).contains { $0.contains("no effect") })
+        // An IPv4 DNS server on an IPv6-only tunnel isn't carried: with DNSDomains, refused (16c M4).
+        #expect(throws: OpenConnectNetworkPlan.Failure.self) {
+            try routedPlan(gateway(ipv4: false, ipv6: true, dns: ["198.51.100.53"]), p)
+        }
     }
 
     @Test func dnsDomainsReplaceGatewaySplitDNS() throws {
@@ -509,21 +533,25 @@ private func routeTexts(_ routes: [OpenConnectNetworkPlan.Route]) -> [String] { 
     }
 
     @Test func notesDescribeTheProfileRouting() throws {
-        let p = try routedProfile(routes: "192.0.2.0/24, 2001:db8::/32", dnsDomains: "example.edu")
+        let p = try routedProfile(routes: "192.0.2.0/24, 2001:db8::/32")
         let notes = try routedPlan(gateway(), p).notes(for: p)
         #expect(notes.first == "Routes from the profile (2 networks); the gateway's routes are ignored")
         #expect(notes.contains("The gateway assigned no IPv6 address: the profile's IPv6 networks are blocked while connected"))
-        #expect(notes.contains("The profile's DNSDomains has no effect: the gateway sent no DNS servers the tunnel carries"))
+        // DNSDomains without a DNS server the tunnel carries: refused, never looked up outside (16c M4).
+        let withDomains = try routedProfile(routes: "192.0.2.0/24, 2001:db8::/32", dnsDomains: "example.edu")
+        #expect(throws: OpenConnectNetworkPlan.Failure(description: OpenConnectProfile.dnsDomainsWithoutServersMessage)) {
+            try routedPlan(gateway(), withDomains)
+        }
         let full = try routedProfile(routes: "0.0.0.0/1, 128.0.0.0/1", dnsDomains: "example.edu")
         #expect(try routedPlan(gateway(dns: ["198.51.100.53"]), full).notes(for: full).contains { $0.contains("full tunnel") })
-        // Search domains outside DNSDomains complete short names into lookups outside the VPN.
+        // Search domains outside DNSDomains are left out (16b), and the Log tab says so.
         let search = gateway(dns: ["198.51.100.53"], domain: "example.com")
         let narrow = try routedProfile(routes: "192.0.2.0/24", dnsDomains: "example.edu")
         let narrowNotes = try routedPlan(search, narrow).notes(for: narrow)
         #expect(narrowNotes == [
             "Routes from the profile (1 network); the gateway's routes are ignored",
             "Split DNS from the profile (1 domain)",
-            "1 search domain from the gateway is outside DNSDomains: short names completed with it are looked up outside the VPN",
+            "1 search domain from the gateway is outside DNSDomains and left out, so short names aren't completed with it into lookups outside the VPN",
         ])
         let covering = try routedProfile(routes: "192.0.2.0/24", dnsDomains: "example.com, example.edu")
         #expect(try !routedPlan(search, covering).notes(for: covering).contains { $0.contains("search domain") })
@@ -540,19 +568,20 @@ private func routeTexts(_ routes: [OpenConnectNetworkPlan.Route]) -> [String] { 
 
     @Test func routesSayTheKillSwitchCantBeOnAndWhy() throws {
         let findings = ConfigReview.review(profile: try routedProfile(routes: "192.0.2.0/24, 2001:db8::/32"))
-        #expect(findings.map(\.code) == ["profile-routes", "kill-switch-unavailable", "routes-without-dns-domains"])
+        #expect(findings.map(\.code) == ["profile-routes", "routes-local-override", "kill-switch-unavailable", "routes-without-dns-domains"])
         #expect(findings.allSatisfy { $0.level == .warning })
         #expect(findings.first?.message == "Routes replaces the gateway's routes: only the listed networks go through the VPN, and other traffic leaves without it")
         let killSwitch = try #require(findings.first { $0.code == "kill-switch-unavailable" })
         #expect(killSwitch.message == OpenConnectProfile.killSwitchConflict)
-        #expect(killSwitch.message.contains("can't be on") && killSwitch.message.contains("undo"))
+        #expect(killSwitch.message.contains("can't be on") && killSwitch.message.contains("Routes or DNSDomains"))
+        #expect(findings[1].message.contains("TunnelVision"))
         // The reason alone: a new profile's kill switch is already off, so no "turn it off".
         #expect(!killSwitch.message.contains("Turn the kill switch off"))
     }
 
     /// Covering prefixes from 0.0.0.0, 128.0.0.0 or :: only: they name no organization's network.
     @Test(arguments: [
-        ("0.0.0.0/1", true), ("0.0.0.0/7", true), ("0.0.0.0/8", false), ("198.51.100.0/24", false),
+        ("0.0.0.0/1", true), ("0.0.0.0/7", true), ("8.0.0.0/8", false), ("198.51.100.0/24", false),
         ("2001:db8::/32", false), ("::/15", true), ("::/16", false),
     ])
     func wideRoutesWarn(route: String, wide: Bool) throws {
@@ -568,7 +597,9 @@ private func routeTexts(_ routes: [OpenConnectNetworkPlan.Route]) -> [String] { 
     @Test func fullTunnelRoutesWarn() throws {
         let findings = ConfigReview.review(profile: try routedProfile(routes: "0.0.0.0/1, 128.0.0.0/1"))
         let full = try #require(findings.first { $0.code == "full-tunnel-routes" })
-        #expect(full.level == .warning)
+        #expect(full.level == .risk)  // `wombat check --strict` fails on it (round 16)
+        #expect(findings.first == full)
+        #expect(findings.contains { $0.code == "routes-local-override" })  // half of IPv4 is still outside (16c M3)
         #expect(full.message.contains("all of IPv4") && full.message.contains("IPv6 goes into the VPN too"))
         #expect(!findings.contains { $0.code == "family-outside" })
         let routes = try #require(findings.first { $0.code == "profile-routes" })
@@ -594,9 +625,10 @@ private func routeTexts(_ routes: [OpenConnectNetworkPlan.Route]) -> [String] { 
 
     @Test func dnsDomainsWarnAndAreIgnoredOnFullTunnelRoutes() throws {
         let alone = ConfigReview.review(profile: try routedProfile(dnsDomains: "example.edu"))
-        #expect(alone.map(\.code) == ["profile-dns-domains"])
-        #expect(alone.first?.level == .warning)
-        #expect(alone.first?.message.contains("other names are looked up outside the VPN") == true)
+        // DNSDomains alone refuses the kill switch too (round 16, Fable M1).
+        #expect(alone.map(\.code) == ["kill-switch-unavailable", "profile-dns-domains"])
+        #expect(alone.allSatisfy { $0.level == .warning })
+        #expect(alone.last?.message.contains("other names are looked up outside the VPN") == true)
         let split = ConfigReview.review(profile: try routedProfile(routes: "192.0.2.0/24", dnsDomains: "example.edu"))
         #expect(split.contains { $0.code == "profile-dns-domains" })
         #expect(!split.contains { $0.code == "dns-domains-ignored" })
@@ -606,6 +638,45 @@ private func routeTexts(_ routes: [OpenConnectNetworkPlan.Route]) -> [String] { 
         #expect(full.last == ignored)  // after the warnings
         // The review and the Log tab word it the same way.
         #expect(ignored.message == "DNSDomains has no effect on a full tunnel: the VPN's DNS servers answer every lookup")
+    }
+
+    @Test func linkLocalRoutesAndSharedSuffixesWarn() throws {
+        let link = ConfigReview.review(profile: try routedProfile(routes: "169.254.0.0/16, 192.0.2.0/24"))
+        #expect(link.contains { $0.code == "link-local-route" && $0.level == .warning })
+        for domain in ["co.uk", "github.io", "in-addr.arpa", "home.arpa", "local"] {
+            let found = ConfigReview.review(profile: try routedProfile(dnsDomains: domain))
+            #expect(found.contains { $0.code == "wide-dns-domain" }, "\(domain)")
+        }
+        #expect(!ConfigReview.review(profile: try routedProfile(dnsDomains: "example.edu")).contains { $0.code == "wide-dns-domain" })
+    }
+
+    /// The profile's DNSDomains only route lookups; the gateway's split DNS keeps today's behavior.
+    @Test func profileDNSDomainsAreMatchOnly() throws {
+        var info = OpenConnectIPInfo()
+        info.address = "10.1.2.3"; info.netmask = "255.255.255.0"; info.dns = ["10.1.0.53"]
+        info.splitIncludes = ["10.0.0.0/255.0.0.0"]; info.splitDNS = ["corp.example"]
+        #expect(try OpenConnectNetworkPlan.make(info).matchDomainsNoSearch == false)
+        let plan = try OpenConnectNetworkPlan.make(info, profile: try routedProfile(dnsDomains: "example.edu"))
+        #expect(plan.matchDomains == ["example.edu"])
+        #expect(plan.matchDomainsNoSearch)
+    }
+
+    /// 16b: the gateway's search domains outside the profile's DNSDomains are left out, and its
+    /// DNS servers in reserved space get no host route.
+    @Test func searchDomainsOutsideDNSDomainsAndReservedDNSServersAreLeftOut() throws {
+        var info = OpenConnectIPInfo()
+        info.address = "10.1.2.3"; info.netmask = "255.255.255.0"
+        info.dns = ["10.1.0.53", "127.0.0.1", "224.0.0.251", "255.255.255.255"]
+        info.domain = "corp.example.edu other.example"
+        info.splitIncludes = ["10.0.0.0/255.0.0.0"]
+        let plan = try OpenConnectNetworkPlan.make(info, profile: try routedProfile(dnsDomains: "example.edu"))
+        #expect(plan.searchDomains == ["corp.example.edu"])
+        #expect(plan.searchDomainsLeftOut == 1)
+        #expect(plan.dnsServers == ["10.1.0.53"])
+        #expect(routeTexts(plan.ipv4Included).allSatisfy { !$0.hasPrefix("127.") && !$0.hasPrefix("224.") && !$0.hasPrefix("255.") })
+        let gatewayOnly = try OpenConnectNetworkPlan.make(info)
+        #expect(gatewayOnly.searchDomains == ["corp.example.edu", "other.example"])  // unchanged without the profile's keys
+        #expect(gatewayOnly.dnsServers == ["10.1.0.53"])
     }
 
     @Test func wideRouteFindingsAreCapped() throws {
@@ -620,14 +691,15 @@ private func routeTexts(_ routes: [OpenConnectNetworkPlan.Route]) -> [String] { 
         ("192.0.2.0/24", nil, true, true),
         ("192.0.2.0/24", "example.edu", true, true),
         ("192.0.2.0/24", nil, false, false),
-        (nil, "example.edu", true, false),
+        (nil, "example.edu", true, true),
+        (nil, "example.edu", false, false),
         (nil, nil, true, false),
         (nil, nil, false, false),
     ] as [(String?, String?, Bool, Bool)])
     func killSwitchRefusal(routes: String?, dnsDomains: String?, killSwitch: Bool, refused: Bool) throws {
         let p = try routedProfile(routes: routes, dnsDomains: dnsDomains)
         #expect(p.killSwitchRefusal(killSwitch: killSwitch) == (refused ? OpenConnectProfile.killSwitchRefusalMessage : nil))
-        #expect(p.refusesKillSwitch == (routes != nil))
+        #expect(p.refusesKillSwitch == (routes != nil || dnsDomains != nil))
     }
 
     /// A refusal answers someone who has the kill switch on, or asks for it: the reason, then what
@@ -635,7 +707,7 @@ private func routeTexts(_ routes: [OpenConnectNetworkPlan.Route]) -> [String] { 
     @Test func killSwitchRefusalSaysWhyAndWhatToDo() {
         let message = OpenConnectProfile.killSwitchRefusalMessage
         #expect(message.hasPrefix(OpenConnectProfile.killSwitchConflict + " "))
-        #expect(message.hasSuffix("Turn the kill switch off to use Routes, or remove Routes to use the kill switch."))
+        #expect(message.hasSuffix("Turn the kill switch off to use them, or remove Routes and DNSDomains to use the kill switch."))
     }
 
     /// Routes without DNSDomains: lookups follow the gateway's split DNS, or all go to the VPN's
@@ -790,9 +862,10 @@ private func routeTexts(_ routes: [OpenConnectNetworkPlan.Route]) -> [String] { 
         let plan = try routedPlan(gateway(ipv6: true), p)
         var s = gatewayStatus(plan)
         s.recordProfile(p, plan: plan)
-        #expect(s.routes == ["0.0.0.0/0", "::/0"])
+        // 192.0.2.0/24 still goes through the VPN, inside 0.0.0.0/0, so it is listed as the profile's.
+        #expect(s.routes == ["192.0.2.0/24", "::/0", "0.0.0.0/0"])
         #expect(s.leakProtectionRoutes == ["0.0.0.0/0"])
-        #expect(s.routesSummary == "::/0 (from the profile; the gateway's routes are ignored); 0.0.0.0/0 added to keep IPv4 inside the tunnel")
+        #expect(s.routesSummary == "192.0.2.0/24, ::/0 (from the profile; the gateway's routes are ignored); 0.0.0.0/0 added to keep IPv4 inside the tunnel")
 
         let full = try routedProfile(routes: "0.0.0.0/0, ::/0")
         let fullPlan = try routedPlan(gateway(ipv6: true), full)

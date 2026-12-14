@@ -530,7 +530,7 @@ func cmdCheck(_ args: Args) throws {
         }
         if OpenConnectFile.looksLikeProfile(text) {
             let profile = OpenConnectFile.parse(text)
-            // Routes and DNSDomains (issue #5), including that the kill switch can't be on with Routes.
+            // Routes and DNSDomains (issue #5), including that the kill switch can't be on with either.
             let findings = profile.profile.map(ConfigReview.review(profile:)) ?? []
             if profile.profile == nil || (args.has("--strict") && findings.contains { $0.level == .risk }) { failed = true }
             reports.append(FileReport(file: path, valid: profile.profile != nil, protocol: profile.profile == nil ? nil : "anyconnect",

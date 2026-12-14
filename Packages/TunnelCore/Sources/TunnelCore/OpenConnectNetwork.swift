@@ -26,6 +26,9 @@ public struct OpenConnectIPInfo: Equatable, Sendable {
     /// only host routes to the gateway's DNS servers (issue #5), and a family they route that the
     /// gateway gave no address is blocked behind a placeholder.
     public var routesFromProfile = false
+    /// The split-DNS list is the profile's `DNSDomains`: match-only, never added to the search
+    /// list, so "DNSDomains = com" can't complete short names into .com (round 16, Fable L5).
+    public var dnsDomainsFromProfile = false
 
     public init() {}
 }
@@ -51,6 +54,11 @@ public struct OpenConnectNetworkPlan: Equatable, Sendable {
     public var searchDomains: [String] = []
     /// nil: the tunnel's DNS answers every query. Otherwise only these domains (split DNS).
     public var matchDomains: [String]?
+    /// `matchDomains` are the profile's DNSDomains: NEDNSSettings.matchDomainsNoSearch.
+    public var matchDomainsNoSearch = false
+    /// With the profile's DNSDomains on a split tunnel: the gateway's search domains outside them,
+    /// left out so a short name never completes into a lookup outside the VPN (16b, Astra M4).
+    public var searchDomainsLeftOut = 0
     public var mtu: Int?
     /// The gateway routes all IPv4 (or IPv6) but gave no address of the other family, or the
     /// profile's `Routes` lists a family the gateway gave no address of: that family is routed
@@ -219,8 +227,11 @@ public struct OpenConnectNetworkPlan: Equatable, Sendable {
 
         // Only servers of a family the tunnel really carries (a placeholder address carries
         // nothing): another family's would be reached outside the tunnel (S5B-M1).
+        let reservedDNS = info.dns.filter { IPAddressRange($0).flatMap(OpenConnectFile.reservedKind) != nil }
+        if !reservedDNS.isEmpty { plan.dropped.append("DNS servers in loopback, multicast or reserved address space") }
         plan.dnsServers = Array(info.dns.filter { text in
-            guard let host = IPAddressRange(text), host.prefixLength == host.maxPrefix else { return false }
+            // Never a host route into the tunnel for loopback, multicast or reserved space (16b L3).
+            guard let host = IPAddressRange(text), host.prefixLength == host.maxPrefix, OpenConnectFile.reservedKind(host) == nil else { return false }
             return host.family == .v4 ? (plan.ipv4Address != nil && !plan.blockedIPv4) : (plan.ipv6Address != nil && !plan.blockedIPv6)
         }.prefix(maxDNS))
         // The tunnel's DNS servers are reached through the tunnel even when the split routes
@@ -246,6 +257,12 @@ public struct OpenConnectNetworkPlan: Equatable, Sendable {
         // Split DNS only means something for a split tunnel: a full tunnel's DNS answers all.
         if !split.isEmpty && !plan.isFullTunnelIPv4 && !plan.isFullTunnelIPv6 {
             plan.matchDomains = Array(split.prefix(maxDomains))
+            plan.matchDomainsNoSearch = info.dnsDomainsFromProfile
+            if info.dnsDomainsFromProfile, let match = plan.matchDomains {
+                let kept = plan.searchDomains.filter { search in match.contains { search == $0 || search.hasSuffix("." + $0) } }
+                plan.searchDomainsLeftOut = plan.searchDomains.count - kept.count
+                plan.searchDomains = kept
+            }
             if split.count > maxDomains || info.splitDNSTruncated {
                 plan.dropped.append("split-DNS domains beyond \(maxDomains) (looked up outside the tunnel)")
             }

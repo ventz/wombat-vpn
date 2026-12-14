@@ -567,6 +567,8 @@ final class OpenConnectProvider: NEPacketTunnelProvider {
             // [""]: every query goes to the tunnel's DNS first; a split tunnel's split DNS list
             // sends only those domains there.
             dns.matchDomains = plan.matchDomains ?? [""]
+            // The profile's DNSDomains only route lookups; they never become search domains.
+            dns.matchDomainsNoSearch = plan.matchDomainsNoSearch
             settings.dnsSettings = dns
         }
         if let mtu = plan.mtu { settings.mtu = NSNumber(value: mtu) }

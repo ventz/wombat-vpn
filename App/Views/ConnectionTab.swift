@@ -101,7 +101,12 @@ struct ConnectionTab: View {
             } header: {
                 Text("Protection")
             } footer: {
-                if !protection.killSwitch && !tunnel.canAllowLANWithoutKillSwitch {
+                if routesRefuseKillSwitch && !protection.killSwitch {
+                    // Not "takes effect with the kill switch on": this VPN can't have it (round 16, a11y M4).
+                    Text(tunnel.profile?.routes != nil
+                         ? "With the profile's Routes, traffic outside the listed networks already leaves without the VPN, local addresses included, so this switch doesn't apply."
+                         : "This switch takes effect with the kill switch on, which this VPN can't have while its profile sets DNSDomains.")
+                } else if !protection.killSwitch && !tunnel.canAllowLANWithoutKillSwitch {
                     Text("Without the kill switch, macOS sends traffic for your local network outside the tunnel unless the tunnel routes that network itself. This switch takes effect with the kill switch on.")
                 } else {
                     VStack(alignment: .leading, spacing: 6) {
@@ -157,13 +162,13 @@ struct ConnectionTab: View {
         }
     }
 
-    /// The AnyConnect profile sets Routes, which the kill switch would undo (issue #5).
+    /// The AnyConnect profile sets Routes or DNSDomains, which the kill switch can't be on with (issue #5).
     private var routesRefuseKillSwitch: Bool { tunnel.isOpenConnect && tunnel.profile?.refusesKillSwitch == true }
     /// Why, and the way out from where the switch is: normally off (and disabled), or on when it
     /// was set outside Wombat or by an older version.
     private var killSwitchWithRoutes: String {
         protection.killSwitch ? OpenConnectProfile.killSwitchRefusalMessage
-            : OpenConnectProfile.killSwitchConflict + " To use the kill switch, remove Routes from the profile (Config File, Edit…, then Advanced)."
+            : OpenConnectProfile.killSwitchConflict + " To use the kill switch, remove Routes and DNSDomains from the profile (Config File, Edit…, then Advanced)."
     }
 
     private static let lanRisk = "Traffic to local addresses bypasses the tunnel, so a NAS or printer is reachable by IP, but on an untrusted Wi-Fi network it lets the network redirect some traffic (TunnelVision, LocalNet)."

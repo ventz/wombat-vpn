@@ -72,8 +72,8 @@ final class ControlHandler {
             var approved = Set<UUID>()
             if request.command == .up, !alreadyUp {
                 // Refused before any prompt, as the connect itself refuses them: Routes and
-                // DNSDomains need Settings › General's switch, and the kill switch would undo the
-                // profile's Routes (issue #5).
+                // DNSDomains need Settings › General's switch, and the kill switch can't be on with
+                // either of them (issue #5).
                 if let reason = t.profile?.profileRoutesRefusal(allowed: Preferences.allowProfileRoutes) { return .failure(reason) }
                 if let reason = t.profile?.killSwitchRefusal(killSwitch: t.proto?.includeAllNetworks == true) { return .failure(reason) }
                 let affected = store.tunnels.filter { $0 !== t && ($0.hasOnDemandSetting || $0.isKillSwitchActive) }
@@ -267,8 +267,8 @@ final class ControlHandler {
                     try await store.setOnDemand(t, rules)
                 } else {
                     guard let protection = request.protection else { return .failure("No protection settings given") }
-                    // Refused before any approval prompt: the kill switch would undo the profile's
-                    // Routes (issue #5). The store decides from the saved profile; this spares a prompt.
+                    // Refused before any approval prompt: the kill switch can't be on with the profile's
+                    // Routes or DNSDomains (issue #5). The store decides from the saved profile; this spares a prompt.
                     if let reason = t.profile?.killSwitchRefusal(killSwitch: protection.killSwitch) { return .failure(reason) }
                     let current = Control.Protection(proto: t.proto).effective
                     let wanted = protection.effective

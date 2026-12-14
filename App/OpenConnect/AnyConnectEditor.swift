@@ -48,14 +48,17 @@ struct AnyConnectEditor: View {
 
     private var result: OpenConnectFile.ParseResult { OpenConnectFile.parse(text) }
 
-    /// The kill switch is on and the Routes field is filled in: the two can't both be on (issue
-    /// #5), so Save waits for one of them to go. The store refuses it too.
-    private var routesConflictWithKillSwitch: Bool {
-        tunnel?.proto?.includeAllNetworks == true && !routes.trimmingCharacters(in: .whitespaces).isEmpty
-    }
-    /// Under Routes while the kill switch is on: why, and the two ways out.
+    /// The kill switch is on and Routes or DNS domains is filled in: they can't both be on (issue
+    /// #5; DNSDomains too since round 16), so Save waits for one of them to go. The store refuses it too.
+    private var routesConflictWithKillSwitch: Bool { tunnel?.proto?.includeAllNetworks == true && routingFilled }
+    /// Under the fields while the kill switch is on: why, and the two ways out.
     private static let killSwitchIsOn = OpenConnectProfile.killSwitchConflict
-        + " Turn the kill switch off in the Connection tab to use Routes, or clear Routes."
+        + " Turn the kill switch off in the Connection tab to use them, or clear Routes and DNS domains."
+    /// Why Save is dimmed for the routing fields, or nil: shown in place of "Valid.", so the reason
+    /// is visible with Advanced collapsed too (round 16, a11y M3).
+    private var saveBlocker: String? {
+        routesConflictWithKillSwitch ? Self.killSwitchIsOn : routingWithoutSwitch ? Self.switchIsOff : nil
+    }
 
     /// Routes or DNS domains is filled in.
     private var routingFilled: Bool {
@@ -160,14 +163,13 @@ struct AnyConnectEditor: View {
                     if allowProfileRoutes || routingFilled {
                         TextField("Routes", text: $routes, prompt: Text("Optional: 192.0.2.0/24, 2001:db8::/32"))
                             .font(.body.monospaced())
-                            .accessibilityHint(fieldErrors["Routes"] ?? (routesConflictWithKillSwitch ? Self.killSwitchIsOn : routingWithoutSwitch ? Self.switchIsOff : ""))
+                            .accessibilityHint(fieldErrors["Routes"] ?? saveBlocker ?? "")
                         fieldError("Routes")
-                        if routesConflictWithKillSwitch { ErrorLabel(Self.killSwitchIsOn).font(.caption) }
                         TextField("DNS domains", text: $dnsDomains, prompt: Text("Optional: example.edu"))
-                            .accessibilityHint(fieldErrors["DNSDomains"] ?? (routingWithoutSwitch ? Self.switchIsOff : ""))
+                            .accessibilityHint(fieldErrors["DNSDomains"] ?? saveBlocker ?? "")
                         fieldError("DNSDomains")
-                        if routingWithoutSwitch { ErrorLabel(Self.switchIsOff).font(.caption) }
-                        Text("Routes replaces the gateway's: only these networks go through the VPN, other traffic leaves without it, and the kill switch can't be on. DNS domains: on a split tunnel, only these names use the VPN's DNS; every other name uses your network's. Leave both empty to use the gateway's.")
+                        if let saveBlocker { ErrorLabel(saveBlocker).font(.caption) }
+                        Text("Routes and DNS domains are the profile's Routes and DNSDomains. Routes replaces the gateway's: only these networks go through the VPN and other traffic leaves without it. DNS domains: on a split tunnel, only these names use the VPN's DNS; every other name uses your network's. With either, the kill switch can't be on. Leave both empty to use the gateway's.")
                             .font(.caption).foregroundStyle(.secondary)
                     } else {
                         Text("To choose this VPN's own routes and DNS domains in place of the gateway's, turn on “\(OpenConnectProfile.profileRoutesSetting)” in Settings › General.")
@@ -177,7 +179,7 @@ struct AnyConnectEditor: View {
             }
             .formStyle(.grouped)
             if let profile = result.profile {
-                SuccessLabel("Valid. You sign in each time you connect.")
+                if let saveBlocker { ErrorLabel(saveBlocker) } else { SuccessLabel("Valid. You sign in each time you connect.") }
                 // The kill-switch finding is already the error under Routes when that applies.
                 ProfileFindingsList(findings: ConfigReview.review(profile: profile)
                     .filter { !routesConflictWithKillSwitch || $0.code != "kill-switch-unavailable" })

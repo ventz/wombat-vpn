@@ -47,6 +47,19 @@ private struct GeneralSettings: View {
     /// Why the switch stayed on (the VPNs that still use it), for the alert.
     @State private var profileRoutesRefusal: String?
 
+    /// NSAlert with Cancel as the default (Return) button, as for Delete: this weakens protection
+    /// (round 16, Fable L1).
+    private static func confirmProfileRoutes() -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "Let AnyConnect profiles choose their own routes and DNS domains?"
+        alert.informativeText = OpenConnectProfile.profileRoutesTurnOnWarning
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Cancel")
+        let turnOn = alert.addButton(withTitle: "Turn On")
+        turnOn.keyEquivalent = ""
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
     var body: some View {
         Form {
             Section {
@@ -113,6 +126,8 @@ private struct GeneralSettings: View {
             // Issue #5: features that trade protection for flexibility, off unless turned on here.
             Section {
                 Toggle(OpenConnectProfile.profileRoutesSetting, isOn: Binding(get: { allowProfileRoutes }, set: { on in
+                    // On: only after a confirmation says what it trades away.
+                    if on, !Self.confirmProfileRoutes() { return }
                     do { try store.setAllowProfileRoutes(on) } catch { profileRoutesRefusal = error.localizedDescription }
                 }))
             } header: {

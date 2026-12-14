@@ -423,12 +423,15 @@ struct RemovedConfigsBanner: View {
 
     private var names: String { ListFormatter.localizedString(byJoining: store.removedConfigs.map { "“\($0.name)”" }) }
     private var count: Int { store.removedConfigs.count }
-    /// Refused because Settings › General's switch for Routes and DNSDomains is off (issue #5):
-    /// said here, with each gateway, since these VPNs have no Log tab to read it in.
-    private var refusedByTheSwitch: String? {
-        OpenConnectProfile.restoreRefusal(failed.filter { $0.reason == OpenConnectProfile.profileRoutesOffMessage }.map { (name: $0.name, gateway: $0.gateway) })
+    /// Refused because the profile sets Routes or DNSDomains, which a restore never adds (issue
+    /// #5, round 16): said here, with each gateway, since these VPNs have no Log tab to read it in.
+    private var refusedForRouting: String? {
+        OpenConnectProfile.restoreRefusal(failed.filter(\.routing).map { (name: $0.name, gateway: $0.gateway) })
     }
-    private var failedOtherwise: [String] { failed.filter { $0.reason != OpenConnectProfile.profileRoutesOffMessage }.map(\.name) }
+    private var failedOtherwise: [String] { failed.filter { !$0.routing }.map(\.name) }
+    private var otherwiseMessage: String? {
+        failedOtherwise.isEmpty ? nil : "Couldn't restore \(ListFormatter.localizedString(byJoining: failedOtherwise)). The Log has the reason."
+    }
 
     var body: some View {
         HStack(spacing: 12) {
@@ -440,21 +443,26 @@ struct RemovedConfigsBanner: View {
                 Text(count == 1 ? "A VPN was removed outside Wombat" : "\(count) VPNs were removed outside Wombat").font(.headline)
                 Text("macOS removed \(names), for example when a Wombat extension was turned off in System Settings. Wombat still has \(count == 1 ? "its" : "their") settings and can add \(count == 1 ? "it" : "them") back.")
                     .font(.callout).foregroundStyle(.secondary)
-                if let refusedByTheSwitch {
-                    Text(refusedByTheSwitch)
-                        .font(.callout).foregroundStyle(.red)
-                }
-                if !failedOtherwise.isEmpty {
-                    Text("Couldn't restore \(ListFormatter.localizedString(byJoining: failedOtherwise)). The Log has the reason.")
-                        .font(.callout).foregroundStyle(.red)
-                }
+                // ErrorLabel: red text on the orange banner was under 4.5:1 (round 16, a11y M1).
+                if let refusedForRouting { ErrorLabel(refusedForRouting).font(.callout) }
+                if let otherwiseMessage { ErrorLabel(otherwiseMessage).font(.callout) }
             }
             .accessibilityElement(children: .combine)
             Spacer()
             Button("Forget…") { confirmingForget = true }
                 .disabled(store.handlingRemoved)
             Button("Restore") {
-                Task { failed = await store.restoreRemoved() }
+                Task {
+                    failed = await store.restoreRemoved()
+                    // Focus stays on Restore: say what happened (round 16, a11y M2).
+                    let messages = [refusedForRouting, otherwiseMessage].compactMap { $0 }
+                    if !messages.isEmpty {
+                        NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested, userInfo: [
+                            .announcement: messages.joined(separator: " "),
+                            .priority: NSAccessibilityPriorityLevel.high.rawValue,
+                        ])
+                    }
+                }
             }
             .disabled(store.handlingRemoved)
         }

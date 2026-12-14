@@ -91,12 +91,15 @@ The server must be `https://`. Keys that would run something (`CSDWrapper`, `Scr
 and the like) are refused. `wombat check work.anyconnect` lints a profile offline.
 
 `Routes` and `DNSDomains` are optional, and Wombat accepts them only with **Settings › General ›
-Let AnyConnect profiles choose their own routes** turned on (off by default); see
+Let AnyConnect profiles choose their own routes and DNS domains** turned on (off by default); see
 [Your own split tunnel](#your-own-split-tunnel-optional). Each is one comma-separated line:
 networks without host bits (`192.0.2.0/24`; a bare address is one host) and domain names. A
 network or domain listed twice is an error, as is `192.0.2.5/24` (write `192.0.2.0/24`), IPv4
 that isn't plain decimal, such as `010.0.0.0/8` (octal 8 to some tools, decimal 10 to others) or
-`0x7f.0.0.0/8`, and an empty label inside a domain (`corp..example.edu`). Wombat versions from
+`0x7f.0.0.0/8`, IPv6 in an unusual form (an IPv4-mapped `::ffff:10.0.0.0/104`, a prefix
+length such as `/032`), networks no VPN route should name (loopback, multicast, `0.0.0.0/8`,
+`240.0.0.0/4`), and a domain with an empty label or a dot at either end (`corp..example.edu`,
+`.example.edu`). Wombat versions from
 before these keys refuse a profile that sets them ("Unknown key") rather than ignore them.
 
 ## How it's isolated
@@ -149,23 +152,27 @@ that routes `2000::/3` blocks IPv4.
 
 A profile can choose which networks use the VPN instead of the gateway. This is an extra feature,
 off by default: to use it, turn on **Settings › General › Let AnyConnect profiles choose their own
-routes**. It is a trade-off: by default the gateway decides and the kill switch is available, the
-strongest protection. With `Routes`, traffic to everything else leaves without the VPN, and the
-kill switch can't be on.
+routes and DNS domains**. It is a trade-off: by default the gateway decides and the kill switch is
+available, the strongest protection. With `Routes`, traffic to everything else leaves without the
+VPN; with either key, the kill switch can't be on.
 
 **With the switch off** (the default), AnyConnect VPNs work exactly as before, and a profile that
 sets `Routes` or `DNSDomains` is refused wherever it comes in, with the same message: importing
 it in the app or with `wombat import`, saving it in the editor (which shows the Routes and DNS
-domains fields only with the switch on, or while they still hold text to clear), duplicating or
-restoring it, and connecting it.
+domains fields only with the switch on, or while they still hold text to clear), duplicating it,
+and connecting it.
 
-- **Turning the switch on** needs no confirmation. No `wombat` command changes it; Wombat itself
-  changes it only in Settings › General.
-- **Turning it off** is refused while any AnyConnect VPN's profile still sets `Routes` or
-  `DNSDomains`, or is being saved with them. Wombat names those VPNs: remove the keys from them
-  first (Config File, Edit…, then Advanced), and the switch stays on until then. It is refused
-  too while a VPN is still connected with the keys its profile had when it connected (if you
-  canceled the sign-in that reconnects it after you removed them): disconnect it first.
+- **Turning the switch on** asks first, with Cancel as the default, and says what it trades away.
+  No `wombat` command changes it; Wombat itself changes it only in Settings › General. It is an
+  ordinary app setting, so another program running as you could turn it on without that question;
+  a profile with the keys still needs your approval in the app to be imported.
+- **Restore never adds a profile with `Routes` or `DNSDomains`**, switch on or off: a restore of
+  VPNs removed outside Wombat shows nothing for review. The banner names each such VPN's gateway;
+  import its profile file again instead, which shows the keys first.
+- **Turning it off** is refused while any AnyConnect VPN's saved profile still sets `Routes` or
+  `DNSDomains`. Wombat names those VPNs: remove the keys from them first (Config File, Edit…,
+  then Advanced), and the switch stays on until then. Turning it off applies from the next
+  connect: a VPN already connected keeps the routing it connected with until it disconnects.
 - **The extension checks too.** When Wombat saves a VPN whose profile sets either key (which it
   does only with the switch on), it records that in the VPN's configuration, and the extension
   refuses to start a profile with either key without that record, also when macOS starts it on
@@ -195,21 +202,33 @@ With the switch on, this is what the keys do:
   kill switch.
 - **`DNSDomains` replaces the gateway's split DNS.** On a split tunnel, only names under the
   listed domains are looked up with the VPN's DNS servers, and every other name with your
-  network's, even where the gateway sent no split DNS and every lookup used the VPN before. It
-  has no effect on a full tunnel (the VPN's DNS answers every lookup) or when the gateway sends
-  no DNS server the tunnel carries. The gateway's search domains stay: list the gateway's own
-  domain too, or short names completed with it are looked up outside the VPN (the Log tab says
-  when that can happen).
+  network's, even where the gateway sent no split DNS and every lookup used the VPN before. The
+  listed domains only route lookups: unlike a gateway's split DNS, they are never added to the
+  search domains, so a short name isn't completed with them. It
+  has no effect on a full tunnel (the VPN's DNS answers every lookup). When the gateway sends no
+  DNS server the tunnel carries, a VPN with `DNSDomains` doesn't connect, rather than look those
+  names up outside the VPN. On a split tunnel, the gateway's
+  search domains outside the listed domains are left out (on a full tunnel every lookup uses the
+  VPN's DNS anyway), so a short name is never completed into a lookup
+  outside the VPN (the Log tab says when that happens).
 - **Without `DNSDomains`, DNS works as before**, with or without `Routes`. When the gateway sends
   all traffic into the VPN, every lookup still goes to the VPN's DNS after `Routes` narrows it.
 
-**The kill switch can't be on together with `Routes`.** The kill switch sends all traffic into the
-tunnel, which would undo the profile's routes, and protecting only the listed networks would make
-it mean less than its name. So Wombat refuses the combination everywhere: the Connection tab's
-Kill switch can't be turned on (it says why), the editor won't save `Routes` while the kill switch
-is on, `wombat killswitch <name> on` and connecting are refused, and the extension refuses to
-start such a VPN however it was set up. Turn the kill switch off to use `Routes`, or remove
-`Routes` to use the kill switch. `DNSDomains` alone doesn't affect the kill switch.
+**The kill switch can't be on together with `Routes` or `DNSDomains`.** The kill switch sends all
+traffic and every DNS lookup into the tunnel. `Routes` would undo that, and protecting only the
+listed networks would make it mean less than its name; `DNSDomains` would send other lookups
+outside, to your network's resolver when the local network is allowed. So Wombat refuses the
+combination everywhere: the Connection tab's Kill switch can't be turned on (it says why), the
+editor won't save either key while the kill switch is on, `wombat killswitch <name> on` and
+connecting are refused, and the extension refuses to start such a VPN however it was set up. An
+edit and a kill-switch change to the same VPN are saved one at a time, so neither can undo the
+other. Turn the kill switch off to use the keys, or remove them to use the kill switch.
+
+**Without the kill switch, the listed networks aren't protected from the local network.** A
+network that announces narrower routes for them (TunnelVision, CVE-2024-3661) can send that
+traffic around the VPN; the review warns about it. Use the gateway's routes with the kill switch
+where that matters. A `Routes` list that amounts to a full tunnel is flagged as a risk (so
+`wombat check --strict` fails on it): use the kill switch instead.
 
 **Nothing changes until you approve it.** With the switch on, importing a profile (also with
 `wombat import`) still needs your approval in the app, and the review lists its routes, widest
@@ -218,8 +237,9 @@ In the editor, both fields are under **Advanced**; clear `Routes` to go back to 
 routes and allow the kill switch again. `wombat check` warns about every profile that sets them,
 and in particular about very wide entries (shorter than /8 for IPv4 or /16 for IPv6, such as
 `0.0.0.0/2`), lists that amount to a full tunnel, a family left outside, `Routes` without
-`DNSDomains` (where name lookups then go), and top-level domains in `DNSDomains`. These are
-warnings, so `check` still passes, also with `--strict`. While connected, `wombat show` lists the
+`DNSDomains` (where name lookups then go), link-local entries, and top-level or shared suffixes
+in `DNSDomains`. These are warnings, so `check` still passes, except that a list amounting to a
+full tunnel is a risk, which fails `--strict`. While connected, `wombat show` lists the
 profile's networks the tunnel carries, marked "(from the profile; the gateway's routes are
 ignored)", and names what leak protection adds for a full-tunnel list ("::/0 added to keep IPv6
 inside the tunnel"), as does the VPN's Overview. Save Diagnostics gives the same marking and only
