@@ -83,7 +83,7 @@ struct AnyConnectEditor: View {
             Text(tunnel == nil ? "Add AnyConnect VPN" : "Edit “\(tunnel!.name)”")
                 .font(.title2.weight(.semibold))
                 .accessibilityAddTraits(.isHeader)
-            Text("For Cisco AnyConnect and Secure Client gateways (ASA, Firepower) and ocserv. You sign in each time you connect: password, Duo, single sign-on or a certificate.")
+            Text("For Cisco AnyConnect and Secure Client gateways (ASA, Firepower) and ocserv. You sign in each time you connect: password, Okta, Duo, single sign-on, or a certificate.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

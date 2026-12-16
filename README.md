@@ -63,8 +63,8 @@ Wombat speaks standard wg-quick `.conf` files and imports the official app's
 its traffic from deep packet inspection, so exports from the AmneziaWG app import too.
 
 And it connects to **Cisco AnyConnect / Secure Client** gateways (ASA, Firepower, and the open
-source ocserv), the VPN most universities and companies run, with sign-in by password, Duo,
-single sign-on (SAML: Okta, Entra ID, Duo SSO…) or a client certificate from your keychain. One
+source ocserv), the VPN most universities and companies run, with sign-in by password, Okta,
+Duo, or single sign-on (SAML: Entra ID, Duo SSO…), or a client certificate from your keychain. One
 app for your own WireGuard servers and your work or campus VPN, no Cisco client needed.
 
 New in 1.4: Wombat joins **Tailscale** tailnets, including ones run by your own
@@ -109,7 +109,7 @@ scripts/build-signed.sh --install
   import shows where traffic will go and what's risky before anything is saved, and an import
   from the clipboard clears it afterwards, since a configuration holds its private key.
 - **Cisco AnyConnect:** add a VPN by its gateway address and sign in the way your organization
-  does: password, Duo (push, call or passcode), SAML single sign-on (Okta, Entra ID and
+  does: password, Okta, Duo (push, call or passcode), or SAML single sign-on (Entra ID and
   others) in your default browser (passkeys and password managers work) or inside Wombat, or a
   keychain certificate. The sign-in shows right on the VPN's Overview, with no pop-up windows.
   Runs on [OpenConnect](https://www.infradead.org/openconnect/) with DTLS, in its own system extension.

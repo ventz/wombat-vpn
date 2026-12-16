@@ -821,7 +821,7 @@ func cmdInstallSkill(_ args: Args) throws {
     # wombat CLI
 
     - `wombat status --json`: tunnels with status (connected, disconnected, …), on-demand, kill switch, protocol (wireguard, amneziawg or anyconnect).
-    - `wombat up <name>` / `wombat down [name]`: connect / disconnect (no name = all). Exit 0 on success. An AnyConnect VPN (protocol anyconnect) first opens a sign-in window in the Wombat app (password, Duo, single sign-on): tell the user to sign in there; the command waits up to about 5 minutes.
+    - `wombat up <name>` / `wombat down [name]`: connect / disconnect (no name = all). Exit 0 on success. An AnyConnect VPN (protocol anyconnect) first opens a sign-in window in the Wombat app (password, Okta, Duo, or single sign-on): tell the user to sign in there; the command waits up to about 5 minutes.
     - `wombat show <name> --json`: peers, endpoints, latest handshake, rx/tx bytes.
     - `wombat check <file> [--strict] [--json]`: lint wg-quick files and .anyconnect profiles offline (AmneziaWG 1.0-2.0 keys included); exit 1 on errors (and on risks with --strict).
     - `(umask 077; wombat genkey > priv) && wombat pubkey < priv`: key pair (the private key file is readable only by you; keep it out of git); `wombat genpsk` for a preshared key.

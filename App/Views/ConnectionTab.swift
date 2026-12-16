@@ -34,7 +34,7 @@ struct ConnectionTab: View {
         Form {
             if tunnel.isOpenConnect {
                 Section {
-                    Text("You sign in each time an AnyConnect VPN connects (password, Duo, single sign-on), so macOS can't connect it on its own. Connect it from Wombat, the menu bar or `wombat up`.")
+                    Text("You sign in each time an AnyConnect VPN connects (password, Okta, Duo, or single sign-on), so macOS can't connect it on its own. Connect it from Wombat, the menu bar or `wombat up`.")
                 } header: {
                     Text("When to connect")
                 }

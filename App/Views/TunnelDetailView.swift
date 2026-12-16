@@ -456,7 +456,7 @@ struct AnyConnectCards: View {
             if let group = profile.group { InfoRow(label: "Group", value: group) }
             if let username = profile.username { InfoRow(label: "Username", value: username) }
             InfoRow(label: "Sign-in", value: profile.clientCertificate == nil
-                    ? "At each connect (password, Duo or single sign-on)"
+                    ? "At each connect (password, Okta, Duo, or single sign-on)"
                     : "Client certificate \(certificateName.flatMap { $0.isEmpty ? nil : $0 } ?? "(missing from the keychain)"), plus whatever the gateway asks")
             InfoRow(label: "Server certificate", value: profile.serverCertificate.map { "Pinned, SHA-256 \($0.prefix(16))…" } ?? "Trusted by macOS")
             InfoRow(label: "Protocol", value: "Cisco AnyConnect (OpenConnect\(profile.dtls ? ", DTLS allowed" : ", TLS only"))")
