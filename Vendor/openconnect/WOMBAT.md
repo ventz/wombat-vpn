@@ -42,6 +42,14 @@ key exchange, post-quantum or not (2026-12-04):
 
 Patch 3 also caps the headers at 1 MiB in total.
 
+Not a patch, but checked the same way: `dtls.c` must still log "Detected MTU of %d bytes (was
+%d)" and `openssl-dtls.c` "DTLS MTU reduced to %d". libopenconnect lowers `ip_info.mtu` after the
+tunnel is up and then reads the tun with a buffer of that size; these lines are the only sign of
+it. The extension (`OpenConnectEngine.onMTUChanged`, TunnelCore `OpenConnectMTUSignal`) reads the
+new MTU from the library and lowers the utun's MTU to match. Without that, every packet above the
+detected MTU is lost (pings pass, web traffic doesn't). If a bump rewords either line, the build
+fails; find the new wording and update `OpenConnectMTUSignal.prefixes` with it.
+
 Re-check each on every version bump. Apart from these, at compile time every process-spawning call
 (`fork`, the `exec` family, `posix_spawn`, `system`) is renamed to a stub in `noexec.c` that
 fails with `ENOSYS`, and the build fails if a reference to a real one remains. That keeps

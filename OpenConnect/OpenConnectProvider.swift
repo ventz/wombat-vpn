@@ -219,6 +219,9 @@ final class OpenConnectProvider: NEPacketTunnelProvider {
         }
         self.plan = plan
         engine.onReconnected = { [weak self] info in self?.reapply(info) }
+        // DTLS path MTU detection lowered the MTU: macOS must send smaller packets, or every one
+        // above it is lost (pings pass, web traffic doesn't; seen on a real gateway, 2026-12-15).
+        engine.onMTUChanged = { [weak self] info in self?.reapply(info) }
         note("Connected to the gateway; \(plan.ipv4Included.count + plan.ipv6Included.count) route(s), \(plan.dnsServers.count) DNS server(s)\(plan.blockedIPv6 ? ", IPv6 kept inside the tunnel" : "")")
         if !plan.dropped.isEmpty {
             note("The gateway sent more than Wombat accepts. Left out: \(plan.dropped.joined(separator: "; ")).")
@@ -337,12 +340,21 @@ final class OpenConnectProvider: NEPacketTunnelProvider {
         }
         queue.async { [weak self] in
             guard let self, next != self.plan else { return }
+            let onlyMTU = self.plan.map { next.differsOnlyInMTU(from: $0) } ?? false
             // The plan changes only once macOS has applied it, and a failure ends the tunnel:
             // routes the gateway now expects must not flow outside it while the status says
-            // they're covered (review 2026-11-18).
+            // they're covered (review 2026-11-18). An MTU-only change moves no route, so a
+            // refusal keeps the current settings instead.
             self.setTunnelNetworkSettings(Self.networkSettings(next, remote: self.gateway, localDiscovery: self.localDiscovery)) { [weak self] error in
                 self?.queue.async { [weak self] in
                     guard let self, !self.isStopped else { return }
+                    if let error, onlyMTU {
+                        self.note("Could not lower the tunnel MTU to \(next.mtu.map(String.init) ?? "?"): \(error.localizedDescription); larger packets may be lost")
+                        return
+                    }
+                    if onlyMTU, let old = self.plan?.mtu, let new = next.mtu {
+                        self.note("Tunnel MTU \(new < old ? "lowered" : "raised") to \(new) bytes (was \(old)) to match the path")
+                    }
                     if let error {
                         self.note("Could not apply the gateway's new settings: \(error.localizedDescription); disconnecting")
                         self.stateLock.withLock { self.current }?.stop()

@@ -171,4 +171,15 @@ for name, old, new in PATCHES:
     if count != 1:
         sys.exit(f"patch-openconnect: expected one anchor in {name}, found {count}: {old[:60]!r}")
     path.write_text(text.replace(old, new))
+# Log lines the extension relies on (TunnelCore OpenConnectMTUSignal): libopenconnect lowers the
+# tunnel MTU on its own and only says so in these lines, which tell Wombat to lower the utun's MTU
+# too (else every packet above it is lost; 2026-12-15). Not patched, only required to exist.
+SIGNALS = [
+    ("dtls.c", '_("Detected MTU of %d bytes (was %d)\\n")'),
+    ("openssl-dtls.c", '_("DTLS MTU reduced to %d\\n")'),
+]
+for name, line in SIGNALS:
+    count = (ROOT / name).read_text().count(line)
+    if count != 1:
+        sys.exit(f"patch-openconnect: expected the MTU log line once in {name}, found {count}: {line!r}")
 print(f"patch-openconnect: applied {len(PATCHES)} substitutions")

@@ -56,6 +56,13 @@ final class OpenConnectEngine: @unchecked Sendable {
     /// restart): the gateway may hand out different settings.
     var onReconnected: (@Sendable (OpenConnectIPInfo) -> Void)?
 
+    /// Called on the main-loop thread when libopenconnect lowered the tunnel MTU on its own (DTLS
+    /// path MTU detection): it then reads the utun with a buffer of that size, so macOS must send
+    /// packets no larger than this, or they are lost (pings pass, TLS and TCP don't; 2026-12-15).
+    var onMTUChanged: (@Sendable (OpenConnectIPInfo) -> Void)?
+    /// The MTU last handed to `onMTUChanged`, or reported by connect/reconnect. Main-loop thread only.
+    private var knownMTU: Int32 = 0
+
     init(settings: Settings, log: @escaping @Sendable (_ level: Int32, _ message: String) -> Void) {
         self.settings = settings
         logLine = log
@@ -81,7 +88,12 @@ final class OpenConnectEngine: @unchecked Sendable {
         _ = openconnect_init_ssl()
         wombat_oc_set_logger { privdata, level, message in
             guard let privdata, let message else { return }
-            Unmanaged<OpenConnectEngine>.fromOpaque(privdata).takeUnretainedValue().log(level, String(cString: message))
+            let engine = Unmanaged<OpenConnectEngine>.fromOpaque(privdata).takeUnretainedValue()
+            let line = String(cString: message)
+            engine.log(level, line)
+            // libopenconnect calls its logger on the thread that owns its state, right after the
+            // change; the line is only a cue, the value is read from the library itself.
+            if level == PRG_INFO, OpenConnectMTUSignal.matches(line) { engine.mtuMayHaveChanged() }
         }
     }()
 
@@ -159,6 +171,7 @@ final class OpenConnectEngine: @unchecked Sendable {
             log(PRG_INFO, "DTLS unavailable; using TLS only")
         }
         refreshTransport()
+        knownMTU = currentMTU()
         return ipInfo()
     }
 
@@ -334,6 +347,22 @@ final class OpenConnectEngine: @unchecked Sendable {
         return out
     }
 
+    /// Only on the thread that owns libopenconnect.
+    private func currentMTU() -> Int32 {
+        guard let vpn else { return 0 }
+        var info: UnsafePointer<oc_ip_info>?
+        guard openconnect_get_ip_info(vpn, &info, nil, nil) == 0, let mtu = info?.pointee.mtu else { return 0 }
+        return mtu
+    }
+
+    /// Only on the thread that owns libopenconnect (it runs from its logger).
+    private func mtuMayHaveChanged() {
+        let mtu = currentMTU()
+        guard mtu > 0, mtu != knownMTU else { return }
+        knownMTU = mtu
+        onMTUChanged?(ipInfo())
+    }
+
     // MARK: Callbacks (C function pointers; privdata is the engine)
 
     private static func engine(_ privdata: UnsafeMutableRawPointer?) -> OpenConnectEngine? {
@@ -426,6 +455,7 @@ final class OpenConnectEngine: @unchecked Sendable {
             return
         }
         engine.refreshTransport()
+        engine.knownMTU = engine.currentMTU()
         engine.onReconnected?(engine.ipInfo())
     }
 

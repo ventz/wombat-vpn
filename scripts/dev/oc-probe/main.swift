@@ -125,6 +125,11 @@ Task {
             print("engine[\(level)]: \(debug ? LogScrubber.scrub(message) : message)")
             collected.add(message)
         }
+        // What the extension would apply to the utun after DTLS MTU detection (2026-12-15). The
+        // socket pair here has no MTU, so pings above it still fail: this shows the cue fires.
+        engine.onMTUChanged = { info in
+            print("mtu changed: engine reports \(info.mtu), plan MTU \((try? OpenConnectNetworkPlan.make(info))?.mtu.map(String.init) ?? "-")")
+        }
         defer { if debug { collected.check(secrets: [session.cookie] + (session.strapKey.map { [$0] } ?? [])) } }
         let info = try engine.connect()
         let plan = try OpenConnectNetworkPlan.make(info)
@@ -147,7 +152,7 @@ Task {
             print("transport before pings: \(engine.transport)")
             var timeout = timeval(tv_sec: 2, tv_usec: 0)
             setsockopt(pair[1], SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-            for (index, size) in [84, 500, 576, 600, 1000, 1300].enumerated() {
+            for (index, size) in [84, 500, 576, 600, 950, 1000, 1300].enumerated() {
                 var replies = 0
                 for seq in 0..<3 {
                     // libopenconnect's macOS tun I/O carries a 4-byte address family first.

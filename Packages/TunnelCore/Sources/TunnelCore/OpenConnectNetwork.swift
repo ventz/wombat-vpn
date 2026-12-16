@@ -302,3 +302,31 @@ public struct OpenConnectStatus: Codable, Equatable, Sendable {
 
     public init() {}
 }
+
+/// libopenconnect lowers the tunnel MTU on its own after the tunnel is up (DTLS path MTU
+/// detection, or a DTLS MTU smaller than the gateway's), and then reads the utun with a buffer of
+/// that size, so any packet macOS still sends at the old, larger MTU is lost: pings and DNS pass,
+/// TLS handshakes and TCP data don't ("can ping but nothing works" on a real gateway, lab-confirmed
+/// 2026-12-15). The library has no callback for it; it only logs one of these lines, on its main
+/// loop, right after the change. The line is only a cue: the engine then reads the MTU from
+/// libopenconnect itself, so a look-alike line costs one harmless re-read.
+/// `scripts/patch-openconnect.py` fails the build if the library stops printing them.
+public enum OpenConnectMTUSignal {
+    public static let prefixes = ["Detected MTU of ", "DTLS MTU reduced to "]
+
+    public static func matches(_ line: String) -> Bool {
+        prefixes.contains { line.hasPrefix($0) }
+    }
+}
+
+extension OpenConnectNetworkPlan {
+    /// True when the two plans differ, and only in their MTU. Such a change is not a security
+    /// decision (routes, DNS and addresses stay), so if macOS refuses it the tunnel keeps its
+    /// current settings instead of disconnecting.
+    public func differsOnlyInMTU(from other: OpenConnectNetworkPlan) -> Bool {
+        guard mtu != other.mtu else { return false }
+        var same = self
+        same.mtu = other.mtu
+        return same == other
+    }
+}

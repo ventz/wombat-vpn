@@ -721,3 +721,56 @@ final class Recorder: @unchecked Sendable {
         #expect(OpenConnectNetworkPlan.maskString(0) == "0.0.0.0")
     }
 }
+
+/// libopenconnect's DTLS MTU detection lowers the MTU after the tunnel is up; the extension
+/// must follow it ("can ping but nothing works" on a real gateway, 2026-12-15).
+@Suite struct OpenConnectMTUChangeTests {
+    @Test(arguments: [
+        ("Detected MTU of 576 bytes (was 1303)", true),
+        ("DTLS MTU reduced to 1290", true),
+        ("No change in MTU after detection (was 1303)", false),
+        ("Established DTLS connection (using OpenSSL). Ciphersuite DTLSv1.2-ECDHE-ECDSA-AES256-GCM-SHA384.", false),
+        ("Received server disconnect: Detected MTU of 1 bytes", false),
+    ])
+    func signalLines(line: String, expected: Bool) {
+        #expect(OpenConnectMTUSignal.matches(line) == expected)
+    }
+
+    private func fullTunnel(mtu: Int) throws -> OpenConnectNetworkPlan {
+        var info = OpenConnectIPInfo()
+        info.address = "10.11.3.238"
+        info.netmask = "255.255.255.0"
+        info.address6 = "2607:fb60:1f01:12::1039"
+        info.netmask6 = "2607:fb60:1f01:12::1039/64"
+        info.dns = ["128.103.200.101"]
+        info.mtu = mtu
+        return try OpenConnectNetworkPlan.make(info)
+    }
+
+    @Test func detectedMTUChangesOnlyTheMTU() throws {
+        let before = try fullTunnel(mtu: 1303)
+        let after = try fullTunnel(mtu: 576)
+        #expect(before != after)
+        #expect(after.mtu == 576)
+        #expect(after.differsOnlyInMTU(from: before))
+    }
+
+    @Test func sameMTUIsNoChange() throws {
+        let plan = try fullTunnel(mtu: 1303)
+        #expect(!plan.differsOnlyInMTU(from: plan))
+    }
+
+    @Test func otherChangesAreNotMTUOnly() throws {
+        let before = try fullTunnel(mtu: 1303)
+        var info = OpenConnectIPInfo()
+        info.address = "10.11.3.239"
+        info.netmask = "255.255.255.0"
+        info.mtu = 576
+        let after = try OpenConnectNetworkPlan.make(info)
+        #expect(!after.differsOnlyInMTU(from: before))
+    }
+
+    @Test func tinyMTUIsClampedTo576() throws {
+        #expect(try fullTunnel(mtu: 300).mtu == 576)
+    }
+}
