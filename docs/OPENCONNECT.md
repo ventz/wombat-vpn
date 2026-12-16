@@ -165,6 +165,21 @@ doesn't count as routing IPv6, and an IPv6-only gateway that routes `2000::/3` b
 - "couldn't listen on localhost port 29786": another VPN client (Cisco Secure Client) holds the
   port the browser answers on. Quit it, or turn off browser sign-in under Advanced.
 
+### Log lines that look worse than they are
+
+Some lines in the **Log** tab read like errors but are normal. The Log tab marks them with an ⓘ
+button that explains each one.
+
+| Line | What it means |
+|---|---|
+| `Server certificate verify failed: unable to get local issuer certificate` | Expected on every connect. The VPN library has no list of trusted certificate authorities of its own, so it always says this. Wombat checks the certificate itself: it must be the one seen at sign-in, and trusted by macOS unless you pinned it. If that check fails, the VPN stops with its own message. |
+| `Unknown DTLS packet type 95, len 16` | A DTLS packet of a type AnyConnect doesn't define, usually one reordered or damaged on the way. It is dropped and the session goes on. Report it only if it repeats or the VPN drops right after it. |
+| `Read error on TLS session: 5` (or `Write error`) | The connection to the gateway was closed under the VPN (a Wi-Fi change, a gateway timeout). The VPN reconnects by itself with the same sign-in: look for `Reconnected to the gateway` right after. |
+| `Detected MTU of 576 bytes (was 1303)`, `DTLS MTU reduced to …` | The network path carries smaller packets than the gateway offered. Wombat lowers the tunnel's packet size to match and logs `Tunnel MTU lowered to …`. |
+| `Could not lower the tunnel MTU …` | macOS refused the smaller size, so large packets may be lost (pings work, pages stall). Turn off DTLS under Advanced, connect again, and report it. |
+| `DTLS Dead Peer Detection detected dead peer!` | DTLS stopped answering for a moment (Wi-Fi change, sleep). Traffic falls back to TLS while DTLS reconnects. If it keeps happening, turn off DTLS under Advanced. |
+| `Dropped an unexpected compressed DTLS packet …` | The gateway sent a compressed packet although compression wasn't agreed on. Wombat drops it; after three in a minute it uses TLS only for that session. |
+
 Tested against: ocserv 1.3 (password + one-time code, client certificates): sign-in and tunnel. A
 Cisco ASA with Okta single sign-on answered the sign-in start and negotiated TLS 1.3; the full
 sign-in there needs a real account.

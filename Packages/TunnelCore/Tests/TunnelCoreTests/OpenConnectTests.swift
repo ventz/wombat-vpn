@@ -774,3 +774,41 @@ final class Recorder: @unchecked Sendable {
         #expect(try fullTunnel(mtu: 300).mtu == 576)
     }
 }
+
+/// Notes for log lines that look like errors but usually aren't (Log tab info button).
+@Suite struct LogLineNoteTests {
+    @Test(arguments: [
+        "2026-12-16T20:18:01.384Z Server certificate verify failed: unable to get local issuer certificate",
+        "2026-12-16T20:18:01.695Z Unknown DTLS packet type 95, len 16",
+        "2026-12-16T11:41:02.100Z Detected MTU of 957 bytes (was 1340)",
+        "2026-12-16T11:41:02.100Z DTLS MTU reduced to 1200",
+        "2026-12-16T11:41:02.500Z Tunnel MTU lowered to 957 bytes (was 1340) to match the path",
+        "2026-12-16T11:41:02.500Z Could not lower the tunnel MTU to 576: refused; larger packets may be lost",
+        "2026-12-15T16:59:01.000Z DTLS Dead Peer Detection detected dead peer!",
+        "2026-12-15T16:59:01.000Z Dropped an unexpected compressed DTLS packet (16 bytes, starts 08 22 80 00; 1 within 60 s)",
+        "Unknown DTLS packet type 95, len 16",
+        "2026-12-16T20:19:11.016Z Read error on TLS session: 5",
+        "2026-12-16T20:19:11.016Z Write error on TLS session: 5",
+    ])
+    func knownLinesHaveANote(line: String) {
+        #expect(LogLineNote.note(for: line) != nil)
+    }
+
+    @Test(arguments: [
+        "2026-12-16T20:18:01.429Z CSTP connected. DPD 10, Keepalive 300",
+        "2026-12-16T20:18:01.625Z Tunnel up on utun10",
+        // Gateway text later in a line never picks up a reassuring note.
+        "2026-12-16T20:18:01.625Z Server said: Unknown DTLS packet type 95",
+        "2026-12-16T20:18:01.625Z CSTP Disconnect: Server certificate verify failed: x",
+        "",
+    ])
+    func otherLinesHaveNone(line: String) {
+        #expect(LogLineNote.note(for: line) == nil)
+    }
+
+    @Test func messageSkipsOnlyATimestamp() {
+        #expect(LogLineNote.message(of: "2026-12-16T20:18:01.384Z Hello there") == "Hello there")
+        #expect(LogLineNote.message(of: "Hello there") == "Hello there")
+        #expect(LogLineNote.message(of: "12 Unknown DTLS packet type") == "12 Unknown DTLS packet type")
+    }
+}

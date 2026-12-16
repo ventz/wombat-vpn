@@ -123,6 +123,21 @@ enum DemoMode {
             manager.protocolConfiguration = proto
             let t = Tunnel(manager: manager, id: UUID())
             t.setDemo(status: status, profile: profile, stats: nil, since: nil)
+            // A last session's log, with the lines the Log tab explains (LogLineNote).
+            t.recentLog = [
+                "2026-12-16T20:18:01.268Z Starting tunnel, requested by the app",
+                "2026-12-16T20:18:01.309Z SSL negotiation with vpn.example.edu",
+                "2026-12-16T20:18:01.384Z Server certificate verify failed: unable to get local issuer certificate",
+                "2026-12-16T20:18:01.387Z Connected to HTTPS on vpn.example.edu with ciphersuite TLSv1.3-TLS_AES_128_GCM_SHA256, key exchange x25519",
+                "2026-12-16T20:18:01.429Z CSTP connected. DPD 10, Keepalive 300",
+                "2026-12-16T20:18:01.625Z Tunnel up on utun10",
+                "2026-12-16T20:18:01.673Z Established DTLS connection (using OpenSSL). Ciphersuite DTLSv1.2-ECDHE-ECDSA-AES256-GCM-SHA384.",
+                "2026-12-16T20:18:01.695Z Unknown DTLS packet type 95, len 16",
+                "2026-12-16T20:18:09.120Z Detected MTU of 576 bytes (was 1303)",
+                "2026-12-16T20:18:09.520Z Tunnel MTU lowered to 576 bytes (was 1303) to match the path",
+                "2026-12-16T20:19:11.016Z Read error on TLS session: 5",
+                "2026-12-16T20:19:11.117Z Reconnected to the gateway",
+            ]
             return t
         }
 

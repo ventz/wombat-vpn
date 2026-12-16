@@ -211,9 +211,7 @@ struct LogTab: View {
             } else {
                 ScrollViewReader { proxy in
                     List(rows, id: \.id) { row in
-                        Text(row.text)
-                            .font(.caption.monospaced())
-                            .textSelection(.enabled)
+                        LogLineRow(text: row.text)
                     }
                     .listStyle(.plain)
                     // The last line, not the count: a full buffer keeps its count as it scrolls.
@@ -253,5 +251,38 @@ struct LogTab: View {
         guard !paused else { return }
         // An empty answer means the tunnel is down: keepRecentLog keeps what was there.
         await store.keepRecentLog(tunnel)
+    }
+}
+
+/// One Log tab line, with an info button for lines that look like errors but usually aren't
+/// (`LogLineNote`; user, 2026-12-16: "worth calling out ... since I am sure others will ask").
+private struct LogLineRow: View {
+    let text: String
+    @State private var showingNote = false
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(text)
+                .font(.caption.monospaced())
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if let note = LogLineNote.note(for: text) {
+                Button { showingNote.toggle() } label: {
+                    Image(systemName: "info.circle")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .help(note)
+                .accessibilityLabel("About this line")
+                .accessibilityHint(note)
+                .popover(isPresented: $showingNote, arrowEdge: .leading) {
+                    Text(note)
+                        .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(width: 320, alignment: .leading)
+                        .padding(12)
+                }
+            }
+        }
     }
 }
