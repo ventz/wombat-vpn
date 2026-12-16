@@ -225,8 +225,10 @@ struct SidebarView: View {
         return shape
             .fill(selected ? Color.primary.opacity(contrast == .increased ? 0.2 : 0.12) : .clear)
             .overlay(alignment: .leading) {
-                // The selection cue that meets 3:1 on its own; the fill alone doesn't.
-                if selected {
+                // The selection cue that meets 3:1 on its own; the fill alone doesn't. Only while
+                // the focus ring is off: the ring already marks the row (user, 2026-12-16: a bar
+                // inside the ring was one cue too many).
+                if selected && !focused {
                     Capsule().fill(Color(nsColor: .controlAccentColor)).frame(width: 3).padding(.vertical, 8).padding(.leading, 3)
                 }
             }
