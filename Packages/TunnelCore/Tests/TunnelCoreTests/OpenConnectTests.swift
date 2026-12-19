@@ -278,6 +278,12 @@ let testHash = String(repeating: "ab", count: 32)
         #expect(AnyConnectReply.message(tree) == "Hello jdoe, 3 tries left")
     }
 
+    /// Newer Cisco gateways answer 404 to "Open AnyConnect VPN Agent", so OpenConnect 9.20 changed
+    /// its default; ours follows it.
+    @Test func defaultUserAgentIsOpenConnects() {
+        #expect(AnyConnectXML.defaultUserAgent == "AnyConnect-compatible OpenConnect VPN Agent \(AnyConnectXML.clientVersion)")
+    }
+
     @Test func buildsInitAndReply() throws {
         let initDoc = try XMLTree.parse(AnyConnectXML.initRequest(groupAccess: "https://vpn.example.edu/staff", groupSelect: "Staff", clientCertFailed: true))
         #expect(initDoc.name == "config-auth")

@@ -90,5 +90,6 @@ ship in the extension bundle (`Contents/Resources/COPYING.LGPL`, `LICENSE.openss
 
 Change the version and SHA-256 together in `scripts/build-openconnect.sh` (verify the tarball's
 GPG signature, key `BE07D9FD54809AB2C4B0FF5F63762CDA67E2F359`, or compare with Homebrew's
-formula), keep `AnyConnectXML.clientVersion`/`defaultUserAgent` in step with the new version,
+formula), keep `AnyConnectXML.clientVersion` in step with the new version and
+`AnyConnectXML.defaultUserAgent` with the name in OpenConnect's `main.c` (it changed in 9.20),
 then run `scripts/dev/ocserv-peer.sh up`, `scripts/dev/oc-probe.sh` and the live tests.

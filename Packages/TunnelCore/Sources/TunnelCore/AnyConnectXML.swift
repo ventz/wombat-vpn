@@ -181,7 +181,9 @@ public enum AnyConnectXML {
     /// The client version reported to the gateway, the same one libopenconnect reports when it
     /// connects the tunnel: some gateways tie the session to it.
     public static let clientVersion = "v9.21"
-    public static let defaultUserAgent = "Open AnyConnect VPN Agent v9.21"
+    /// OpenConnect's own default since 9.20: newer Cisco gateways answer 404 to the older
+    /// "Open AnyConnect VPN Agent".
+    public static let defaultUserAgent = "AnyConnect-compatible OpenConnect VPN Agent \(clientVersion)"
     /// AnyConnect's name for macOS. Also selects the (never run) host-scan binary on the server.
     public static let deviceID = "mac-intel"
 
